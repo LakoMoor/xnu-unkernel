@@ -20,7 +20,10 @@ the JS host are reused.
    LLVM (clang, wasm-ld, ld64.lld), Zig 0.16, Node 24, Python 3, and MIG
    from Apple's open-source `bootstrap_cmds`. Headers for user space come
    from XNU itself and Apple's open-source Libc (APSL), never from an SDK.
-4. Node first, the browser page later.
+4. Node first, then the browser page, which must work like
+   [stass.github.io/freebsd-unkernel](https://stass.github.io/freebsd-unkernel/):
+   the kernel boots in a tab (Web Worker, JSPI + memory64, Chrome/Edge 137+),
+   console in xterm.js, served from GitHub Pages without special headers.
 
 ## Layers
 
@@ -47,6 +50,23 @@ the JS host are reused.
   with the token as XNU does).
 - Commpage: a read-only page mapped at `_COMM_PAGE64_BASE_ADDRESS` with
   version, ncpus, page size, time base fields; no PFZ.
+
+### Host contract (fixed: this is what makes the browser page work)
+The kernel speaks unkernel's host contract unchanged, the way
+freebsd-unkernel's does, so `unkernel/js/core` (Node) and `unkernel/js/web`
+(browser) host it without changes:
+- exports `_start`, `ret_from_fork`, `kw_resume`, `wasm_host_irqs`,
+  a banner, `_end`, `__heap_base`; memory imported;
+- imports: WASI preview1 (console on fd 0/1, clock, `poll_oneoff` for idle),
+  `wasm_switch_to` (JSPI), and the `unkernel.*` / `wasm_driver_*` device
+  imports with the same IRQ bit numbers (block, console size, later net);
+- `wasm_dump_stacktrace` for panics.
+
+The page (`web/`, Vite + xterm.js) mirrors freebsd-unkernel's `web/`: it
+imports unkernel's SDK from source, fetches `kernel.wasm` and the root image
+relative to the page, and `scripts/deploy-pages.sh` publishes the built
+site to the `gh-pages` branch (kernel only from committed, public sources).
+The project page in `docs/` is replaced by the boot page at that point.
 
 ### Kernel
 - Kernel runs in the direct map (VA = PA = linear memory), like unkernel.
@@ -77,4 +97,6 @@ the JS host are reused.
 2. User space on kwemu: mini dyld + libc, `/sbin/launchd` stand-in runs a
    static test; fork/exec/signals/mmap.
 3. zsh interactive on the console; bash + neofetch.
-4. Browser page.
+4. Browser page on GitHub Pages (the same kernel and root image; the page
+   is brought up as soon as phase 1 prints a boot log under Node, since
+   the browser host is the same SDK).
