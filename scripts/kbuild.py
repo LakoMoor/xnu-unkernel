@@ -203,6 +203,7 @@ def includes(comp):
         inc.append("-I" + os.path.join(gen, c))
         inc.append("-I" + os.path.join(SRC, c, sub))
     inc.append("-I" + os.path.join(gen, "export"))
+    inc.append("-I" + os.path.join(SRC, "osfmk", "wasm", "sdk"))
     inc.append("-I" + os.path.join(SRC, "osfmk", "libsa"))
     inc.append("-I" + os.path.join(SRC, "EXTERNAL_HEADERS"))
     inc.append("-I" + SRC)

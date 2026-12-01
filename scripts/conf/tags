@@ -9,3 +9,4 @@ importance_inheritance config_coalitions config_user_notification
 vm_pressure_events memorystatus
 config_setuid
 msgb_small
+config_macf config_audit

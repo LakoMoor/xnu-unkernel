@@ -1,0 +1,126 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>xnu-unkernel</title>
+<meta name="description" content="Apple's XNU kernel compiled to WebAssembly, running Darwin/arm64 user space on an AArch64 emulator.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600&family=Inter:wght@400;600;800&display=swap" rel="stylesheet">
+<style>
+:root {
+  --bg: #f6f5f1; --fg: #1b1b1a; --muted: #6b6a64; --line: #dcdad2;
+  --card: #ffffff; --accent: #2f6fde; --ok: #1f8a4c; --wip: #c27a12; --todo: #a3a19a;
+  --term-bg: #15161a; --term-fg: #d7d7d2;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #111214; --fg: #e9e8e3; --muted: #9a998f; --line: #2a2b2f;
+    --card: #191a1d; --accent: #7aa7ff; --ok: #4cc27d; --wip: #e0a43c; --todo: #5c5b56;
+    --term-bg: #0b0c0e;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--fg);
+  font: 16px/1.6 Inter, system-ui, sans-serif; }
+main { max-width: 920px; margin: 0 auto; padding: 56px 16px 80px; }
+h1 { font-size: clamp(2.2rem, 7vw, 3.6rem); line-height: 1.05; margin: 0 0 12px; letter-spacing: -0.03em; font-weight: 800; }
+h2 { font-size: 1.25rem; margin: 56px 0 14px; letter-spacing: -0.01em; }
+p.lede { font-size: 1.15rem; color: var(--muted); max-width: 640px; margin: 0 0 24px; }
+a { color: var(--accent); }
+code, pre, .mono { font-family: "JetBrains Mono", ui-monospace, monospace; font-size: 0.88em; }
+.links { display: flex; gap: 12px; flex-wrap: wrap; }
+.btn { display: inline-block; padding: 9px 16px; border-radius: 8px; border: 1px solid var(--line);
+  text-decoration: none; color: var(--fg); background: var(--card); font-weight: 600; font-size: 0.95rem; }
+.btn.primary { background: var(--fg); color: var(--bg); border-color: var(--fg); }
+
+.term { margin-top: 36px; background: var(--term-bg); color: var(--term-fg); border-radius: 12px;
+  padding: 18px 20px; overflow-x: auto; box-shadow: 0 10px 30px rgba(0,0,0,.18); }
+.term .bar { display: flex; gap: 6px; margin-bottom: 14px; }
+.term .bar i { width: 11px; height: 11px; border-radius: 50%; background: #3a3b40; display: block; }
+.term pre { margin: 0; white-space: pre; line-height: 1.45; }
+.term .c { color: #7aa7ff; } .term .g { color: #6fd08f; } .term .d { color: #85857d; }
+.caption { color: var(--muted); font-size: 0.85rem; margin-top: 8px; }
+
+.stack { display: grid; gap: 8px; }
+.layer { display: grid; grid-template-columns: 170px 1fr; gap: 16px; align-items: baseline;
+  background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 12px 16px; }
+.layer b { font-size: 0.95rem; }
+.layer span { color: var(--muted); font-size: 0.93rem; }
+.layer.new { border-color: var(--accent); }
+
+.phases { list-style: none; padding: 0; margin: 0; display: grid; gap: 8px; }
+.phases li { display: grid; grid-template-columns: 92px 1fr; gap: 16px; padding: 12px 16px;
+  background: var(--card); border: 1px solid var(--line); border-radius: 10px; }
+.tag { font: 600 0.72rem/1.9 "JetBrains Mono", monospace; text-transform: uppercase; letter-spacing: .04em;
+  border-radius: 6px; text-align: center; align-self: start; color: #fff; }
+.tag.wip { background: var(--wip); } .tag.todo { background: var(--todo); } .tag.ok { background: var(--ok); }
+.phases small { display: block; color: var(--muted); font-size: 0.9rem; }
+.meter { height: 6px; background: var(--line); border-radius: 3px; margin-top: 8px; overflow: hidden; }
+.meter div { height: 100%; background: var(--wip); }
+
+pre.block { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; overflow-x: auto; }
+footer { margin-top: 64px; color: var(--muted); font-size: 0.88rem; border-top: 1px solid var(--line); padding-top: 18px; }
+
+@media (max-width: 600px) {
+  .layer, .phases li { grid-template-columns: 1fr; gap: 4px; }
+  .tag { justify-self: start; padding: 0 8px; }
+}
+</style>
+</head>
+<body>
+<main>
+  <h1>xnu-unkernel</h1>
+  <p class="lede">Apple's XNU kernel compiled to WebAssembly. Darwin/arm64 programs run on an
+    AArch64 user-mode emulator, in Node.js now and in the browser later.
+    The goal is an interactive <code>zsh</code> and <code>neofetch</code>.</p>
+  <div class="links">
+    <a class="btn primary" href="https://github.com/LakoMoor/xnu-unkernel">Source on GitHub</a>
+    <a class="btn" href="https://github.com/LakoMoor/xnu-unkernel/blob/main/PLAN.md">Plan</a>
+  </div>
+
+  <div class="term" aria-label="Target session (not running yet)">
+    <div class="bar"><i></i><i></i><i></i></div>
+<pre><span class="d">$ node boot.mjs xnu.wasm initrd.cpio</span>
+Darwin Kernel Version 25.4.0: xnu-12377.121.6~wasm/RELEASE_WASM
+<span class="d">...</span>
+<span class="g">localhost</span>% <span class="c">uname -sm</span>
+Darwin arm64
+<span class="g">localhost</span>% <span class="c">neofetch</span></pre>
+  </div>
+  <div class="caption">The target, not a recording: the kernel does not boot yet (see Status).</div>
+
+  <h2>How it fits together</h2>
+  <div class="stack">
+    <div class="layer"><b>User space</b><span>Mach-O arm64 built from source: a small libc and dyld, zsh, bash, neofetch. No binaries from a Mac.</span></div>
+    <div class="layer"><b>kwemu</b><span>AArch64 EL0 emulator from <a href="https://github.com/pithings/unkernel">unkernel</a>. Runs user code, reports <code>svc #0x80</code> and page faults to the kernel.</span></div>
+    <div class="layer new"><b>XNU, arch <code>wasm</code></b><span>The real Mach + BSD + IOKit + libkern, compiled with clang for <code>wasm64</code>. New machine layer: pmap writing kwemu page tables, thread switching with JSPI, a polled timer, a RAM root file system.</span></div>
+    <div class="layer"><b>JS host</b><span>Node.js (later a web page): memory, console, clock, stack switching.</span></div>
+  </div>
+
+  <h2>Status</h2>
+  <ol class="phases">
+    <li><span class="tag wip">now</span><div><b>0. The kernel compiles</b>
+      <small>Build driver, MIG and generated sources work. Writing the <code>osfmk/wasm</code> machine layer: 81 of 109 <code>osfmk/kern</code> files compile.</small>
+      <div class="meter"><div style="width:74%"></div></div></div></li>
+    <li><span class="tag todo">next</span><div><b>1. Boot to <code>bsd_init</code></b><small>Link, run under Node, mount the root file system.</small></div></li>
+    <li><span class="tag todo">later</span><div><b>2. User space</b><small>dyld, libc, fork, exec, signals, mmap.</small></div></li>
+    <li><span class="tag todo">later</span><div><b>3. zsh and neofetch</b><small>Interactive shell on the console.</small></div></li>
+    <li><span class="tag todo">later</span><div><b>4. Browser</b><small>The same kernel on this page.</small></div></li>
+  </ol>
+
+  <h2>Builds without macOS</h2>
+  <p>Everything runs on Linux: LLVM (clang, wasm-ld, ld64.lld), Zig, Node, Python, and MIG
+    from Apple's open-source <code>bootstrap_cmds</code>. No Xcode or SDK.</p>
+<pre class="block">sh scripts/fetch.sh
+sh scripts/build-mig.sh
+LLVM=/path/to/llvm/bin python3 scripts/kbuild.py config gen compile</pre>
+
+  <footer>
+    Builds on <a href="https://github.com/pithings/unkernel">pithings/unkernel</a> and
+    <a href="https://github.com/stass/freebsd-unkernel">stass/freebsd-unkernel</a>.
+    XNU is © Apple Inc. under the APSL 2.0. Not affiliated with Apple.
+  </footer>
+</main>
+</body>
+</html>

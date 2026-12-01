@@ -1,0 +1,199 @@
+From ea568e5107c8c0b9e70f605fc7bce6e47f4683e6 Mon Sep 17 00:00:00 2001
+From: LakoMoor <lakomoor@gmail.com>
+Date: Wed, 2 Dec 2026 00:54:44 +0300
+Subject: [PATCH 2/2] wasm: thread, task, cpu_data and TrustCache stand-ins;
+ more MI arch cases
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ libkern/libkern/OSAtomic.h      |  8 +++++-
+ osfmk/kern/ast.c                |  2 ++
+ osfmk/kern/debug.c              |  2 ++
+ osfmk/kern/lock_ticket.c        |  2 +-
+ osfmk/kern/socd_client_kern.h   |  2 +-
+ osfmk/vm/vm_compressor_xnu.h    |  2 +-
+ osfmk/wasm/locks.h              |  5 +++-
+ osfmk/wasm/pmap.h               |  4 ++-
+ osfmk/wasm/sdk/TrustCache/API.h | 49 +++++++++++++++++++++++++++++++++
+ 9 files changed, 70 insertions(+), 6 deletions(-)
+ create mode 100644 osfmk/wasm/sdk/TrustCache/API.h
+
+diff --git a/libkern/libkern/OSAtomic.h b/libkern/libkern/OSAtomic.h
+index 910a110..c22a05d 100644
+--- a/libkern/libkern/OSAtomic.h
++++ b/libkern/libkern/OSAtomic.h
+@@ -694,7 +694,13 @@ OSSynchronizeIO(void)
+ 
+ #if     defined(KERNEL_PRIVATE)
+ 
+-#if     defined(__arm__) || defined(__arm64__)
++#if     defined(__wasm__)
++static inline void
++OSMemoryBarrier(void)
++{
++	__atomic_thread_fence(__ATOMIC_SEQ_CST);
++}
++#elif   defined(__arm__) || defined(__arm64__)
+ static inline void
+ OSMemoryBarrier(void)
+ {
+diff --git a/osfmk/kern/ast.c b/osfmk/kern/ast.c
+index 4bfc59a..4c1eabe 100644
+--- a/osfmk/kern/ast.c
++++ b/osfmk/kern/ast.c
+@@ -367,8 +367,10 @@ handle_user_asts_interrupts_enabled(ast_t reasons, thread_t thread, task_t task)
+ #if CONFIG_CPU_COUNTERS
+ 		kpc_thread_ast_handler(thread);
+ #endif /* CONFIG_CPU_COUNTERS */
++#if KPERF
+ 		kperf_thread_ast_handler(thread);
+ 		thread->kperf_ast = 0;
++#endif /* KPERF */
+ 	}
+ 
+ 	if (reasons & AST_RESET_PCS) {
+diff --git a/osfmk/kern/debug.c b/osfmk/kern/debug.c
+index 48f9405..09cab76 100644
+--- a/osfmk/kern/debug.c
++++ b/osfmk/kern/debug.c
+@@ -179,6 +179,8 @@ struct additional_panic_data_buffer *panic_data_buffers = NULL;
+ #define TRAP_DEBUGGER __asm__ volatile(".long 0xe7ffdeff")
+ #elif defined (__x86_64__)
+ #define TRAP_DEBUGGER __asm__("int3")
++#elif defined (__wasm__)
++#define TRAP_DEBUGGER __builtin_trap()
+ #else
+ #error No TRAP_DEBUGGER for this architecture
+ #endif
+diff --git a/osfmk/kern/lock_ticket.c b/osfmk/kern/lock_ticket.c
+index 067f5e3..07f409a 100644
+--- a/osfmk/kern/lock_ticket.c
++++ b/osfmk/kern/lock_ticket.c
+@@ -60,7 +60,7 @@ extern uint64_t LockTimeOutTSC;
+ #define TICKET_LOCK_PANIC_TIMEOUT LockTimeOutTSC
+ #endif /* defined(__x86_64__) */
+ 
+-#if defined(__arm64__)
++#if defined(__arm64__) || defined(__wasm__)
+ extern uint64_t TLockTimeOut;
+ #define TICKET_LOCK_PANIC_TIMEOUT TLockTimeOut
+ #endif /* defined(__arm64__) */
+diff --git a/osfmk/kern/socd_client_kern.h b/osfmk/kern/socd_client_kern.h
+index 2a20e6f..df1ef68 100644
+--- a/osfmk/kern/socd_client_kern.h
++++ b/osfmk/kern/socd_client_kern.h
+@@ -90,7 +90,7 @@ do { \
+ #define SOCD_PACK_LSB(h, lsb) ((((uint64_t)(SOCD_##h)) & 0xfffffffffffffffe) | ((uint64_t)(SOCD_##lsb) & 0x1))
+ 
+ /* Test macros for proper functionality locally before nominating. */
+-#if !defined(__arm64__)
++#if !defined(__arm64__) && !defined(__wasm__)
+ static_assert(SOCD_PACK_2X32(VALUE(0xffff1000), VALUE(0xffff1200)) == 0xffff1000ffff1200, "PACK_2X32 failed to return expected output.");
+ static_assert(SOCD_PACK_LSB(VALUE(0xffff), VALUE(0x0)) == 0xfffe, "PACK_LSB failed to return expected output.");
+ #endif // !defined(__arm64__)
+diff --git a/osfmk/vm/vm_compressor_xnu.h b/osfmk/vm/vm_compressor_xnu.h
+index 7afe53d..c5c4b33 100644
+--- a/osfmk/vm/vm_compressor_xnu.h
++++ b/osfmk/vm/vm_compressor_xnu.h
+@@ -118,7 +118,7 @@
+ #define C_SLOT_C_CODEC_BITS             1
+ #define C_SLOT_C_POPCOUNT_BITS          0
+ 
+-#elif defined(__x86_64__)               /* 256G from the heap start */
++#elif defined(__x86_64__) || defined(__wasm__) /* 256G from the heap start */
+ #define C_SLOT_PACKED_PTR_BITS          36
+ #define C_SLOT_PACKED_PTR_SHIFT         2
+ #define C_SLOT_PACKED_PTR_BASE          ((uintptr_t)KERNEL_PMAP_HEAP_RANGE_START)
+diff --git a/osfmk/wasm/locks.h b/osfmk/wasm/locks.h
+index 9142ae8..2bc4c3d 100644
+--- a/osfmk/wasm/locks.h
++++ b/osfmk/wasm/locks.h
+@@ -123,7 +123,10 @@ extern bool                has_lock_pv;
+ #define current_thread()                        current_thread_fast()
+ #define lock_get_timebase()                     ml_get_timebase()
+ 
+-#define __hw_spin_wait_load(ptr, load_var, cond_result, cond_expr) ({ \
++#define wait_for_event()        do { } while (0)
++
++#define __hw_spin_wait_load(
++ptr, load_var, cond_result, cond_expr) ({ \
+ 	load_var = os_atomic_load(ptr, relaxed);                                \
+ 	cond_result = (cond_expr);                                              \
+ })
+diff --git a/osfmk/wasm/pmap.h b/osfmk/wasm/pmap.h
+index ca99984..e0aebf0 100644
+--- a/osfmk/wasm/pmap.h
++++ b/osfmk/wasm/pmap.h
+@@ -55,7 +55,6 @@ struct pmap {
+ 	os_ref_atomic_t         ref_count;
+ 	decl_simple_lock_data(, lock);
+ 	ledger_t                ledger;
+-	struct pmap_statistics  stats;
+ 	vm_map_address_t        min, max;
+ 	unsigned int            type;
+ 	bool                    is_64bit;
+@@ -70,6 +69,9 @@ struct pmap {
+ 
+ extern struct pmap kernel_pmap_store;
+ 
++/* Start of the kernel heap: everything the kernel allocates is above it. */
++#define KERNEL_PMAP_HEAP_RANGE_START VM_MIN_KERNEL_ADDRESS
++
+ #define PMAP_CONTEXT(pmap, thread)
+ #define PMAP_SWITCH_USER(th, new_map, my_cpu) pmap_switch_user((th), (new_map))
+ extern void pmap_switch_user(thread_t th, vm_map_t map);
+diff --git a/osfmk/wasm/sdk/TrustCache/API.h b/osfmk/wasm/sdk/TrustCache/API.h
+new file mode 100644
+index 0000000..a2dc184
+--- /dev/null
++++ b/osfmk/wasm/sdk/TrustCache/API.h
+@@ -0,0 +1,49 @@
++/*
++ * Copyright (c) 2026 xnu-unkernel contributors
++ * SPDX-License-Identifier: APSL-2.0
++ *
++ * Stand-in for the SDK's libTrustCache interface, which is not open
++ * source.  The wasm kernel loads no trust caches: these are only the types
++ * XNU's headers name.
++ */
++#ifndef _WASM_SDK_TRUSTCACHE_API_H_
++#define _WASM_SDK_TRUSTCACHE_API_H_
++
++#include <stdint.h>
++#include <stddef.h>
++#include <stdbool.h>
++
++#define kTCEntryHashSize 20
++
++typedef uint32_t TCType_t;
++typedef uint32_t TCQueryType_t;
++typedef uint32_t TCCapabilities_t;
++typedef uint32_t TCReturn_t;
++
++typedef struct TrustCache {
++	struct TrustCache *next;
++	struct TrustCache *prev;
++	const void *module;
++	size_t moduleSize;
++} TrustCache_t;
++
++typedef struct TrustCacheQueryToken {
++	const TrustCache_t *trustCache;
++	const void *trustCacheEntry;
++} TrustCacheQueryToken_t;
++
++typedef struct TrustCacheRuntime {
++	const void *image4RT;
++	bool allowSecondStaticTC;
++	bool allowEngineeringTC;
++	bool allowLegacyTC;
++	TrustCache_t *staticTCList;
++	TrustCache_t *engineeringTCList;
++	TrustCache_t *loadableTCList;
++} TrustCacheRuntime_t;
++
++typedef struct TrustCacheMutableRuntime {
++	TrustCache_t *trustCacheList;
++} TrustCacheMutableRuntime_t;
++
++#endif /* _WASM_SDK_TRUSTCACHE_API_H_ */
