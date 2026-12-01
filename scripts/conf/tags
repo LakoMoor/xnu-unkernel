@@ -1,0 +1,11 @@
+# Config tags for the wasm kernel (see config/MASTER for their meaning).
+wasm small release
+mach mach_bsd psynch sysv_sem sysv_msg sysv_shm config_coredump
+devfs fdesc fifo nullfs config_mnt_suid
+config_sched_timeshare_core config_sched_deferred_ast config_clutch
+iokit iokitcpp no_kernel_hid
+libkerncpp zlib crypto_sha2
+importance_inheritance config_coalitions config_user_notification
+vm_pressure_events memorystatus
+config_setuid
+msgb_small
