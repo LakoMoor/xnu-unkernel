@@ -1,7 +1,8 @@
 From 76a3127b82e93b1e36549c0f93f08a51f8c67c68 Mon Sep 17 00:00:00 2001
 From: xnu-unkernel <xnu-unkernel@localhost>
 Date: Wed, 2 Dec 2026 10:25:30 +0300
-Subject: [PATCH 7/9] wasm: the kernel links and boots to the root device wait
+Subject: [PATCH 07/10] wasm: the kernel links and boots to the root device
+ wait
 
 Startup callbacks without arguments, C++ constructors before IOKit,
 binaryen fpcast-emu for XNU's function pointer casts, zone and kmem

@@ -1,0 +1,62 @@
+#!/bin/sh
+# SPDX-License-Identifier: BSD-2-Clause
+# The C compiler for XNU/wasm user space: clang for arm64 Mach-O against the
+# musl sysroot (scripts/ulibc.py); links static executables (ld64.lld, then
+# scripts/macho-static.py, as ld64.lld has no -static).
+#   xnu-cc [cc options] files...      (like cc; -c/-S/-E only compile)
+set -e
+here=$(cd "$(dirname "$0")" && pwd)
+root=$(dirname "$here")
+LLVM=${LLVM:-/opt/homebrew/opt/llvm/bin}
+LD64=${LD64:-$(command -v ld64.lld 2>/dev/null || echo /opt/homebrew/opt/lld/bin/ld64.lld)}
+SYSROOT=${XNU_SYSROOT:-$root/build/userland/sysroot}
+RES=$("$LLVM/clang" -print-resource-dir)
+CC="$LLVM/clang --target=arm64-apple-macos11 -nostdinc -isystem $SYSROOT/include -isystem $RES/include
+ -U__APPLE__ -U__MACH__ -D__xnu_unkernel__ -fno-stack-protector -fno-stack-check
+ -Wno-unused-command-line-argument -mno-outline-atomics"
+
+link=1
+out=a.out
+for a in "$@"; do
+	case "$a" in
+	-c|-S|-E|-M|-MM|-print-*|--version|-v|-dumpversion|-dumpmachine) link=0 ;;
+	esac
+done
+if [ $link = 0 ]; then
+	case " $* " in
+	*" -dumpmachine "*) echo aarch64-apple-darwin; exit 0 ;;
+	esac
+	exec $CC "$@"
+fi
+
+# split compile inputs from link options; compile sources to temporaries
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/xnu-cc.XXXXXX")
+trap 'rm -rf "$tmp"' EXIT
+objs=
+libs=
+cflags=
+n=0
+while [ $# -gt 0 ]; do
+	a=$1; shift
+	case "$a" in
+	-o) out=$1; shift ;;
+	-o*) out=${a#-o} ;;
+	*.c|*.s|*.S|*.cc|*.cpp)
+		n=$((n + 1)); o="$tmp/$n.o"
+		$CC $cflags -c "$a" -o "$o"
+		objs="$objs $o" ;;
+	*.o|*.a) objs="$objs $a" ;;
+	-l*) libs="$libs $a" ;;
+	-L*) libs="$libs $a" ;;
+	-Wl,*) libs="$libs $(echo "${a#-Wl,}" | tr ',' ' ')" ;;
+	-static|-s|-rdynamic|-pthread|-shared|-pie|-no-pie) ;;
+	*) cflags="$cflags $a" ;;
+	esac
+done
+rt=$RES/lib/darwin/libclang_rt.osx.a
+[ -f "$rt" ] || rt=$SYSROOT/lib/libclang_rt.builtins.a
+[ -f "$rt" ] || rt=
+"$LD64" -arch arm64 -platform_version macos 11.0 11.0 -e _start -headerpad 0x400 \
+	-dead_strip -o "$tmp/out.dyn" "$SYSROOT/lib/crt1.o" $objs -L"$SYSROOT/lib" $libs -lc $rt
+python3 "$here/macho-static.py" "$tmp/out.dyn" "$out"
+chmod +x "$out"

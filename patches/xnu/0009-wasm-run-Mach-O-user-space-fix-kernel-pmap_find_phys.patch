@@ -1,7 +1,7 @@
 From a75b3daffd7df4e00cf7f8bcb6b95f7f72fd37fe Mon Sep 17 00:00:00 2001
 From: xnu-unkernel <xnu-unkernel@localhost>
 Date: Wed, 2 Dec 2026 11:00:16 +0300
-Subject: [PATCH 9/9] wasm: run Mach-O user space; fix kernel pmap_find_phys
+Subject: [PATCH 09/10] wasm: run Mach-O user space; fix kernel pmap_find_phys
  and page claims
 
 pmap_find_phys(kernel_pmap) reported every address as mapped, so
