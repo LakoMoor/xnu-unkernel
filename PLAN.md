@@ -19,7 +19,7 @@ the JS host are reused.
 3. **No macOS needed to build.** Every step runs on a Linux host:
    LLVM (clang, wasm-ld, ld64.lld), Zig 0.16, Node 24, Python 3, and MIG
    from Apple's open-source `bootstrap_cmds`. Headers for user space come
-   from XNU itself and Apple's open-source Libc (APSL), never from an SDK.
+   from the Darwin port of musl. The build uses no Apple SDK.
 4. Node first, then the browser page, which must work like
    [stass.github.io/freebsd-unkernel](https://stass.github.io/freebsd-unkernel/):
    the kernel boots in a tab (Web Worker, JSPI + memory64, Chrome/Edge 137+),
@@ -30,11 +30,11 @@ the JS host are reused.
 | Layer | Source | Notes |
 | --- | --- | --- |
 | kwemu | `unkernel/` as is (`zig build`, `libkwemu.a`, ABI 4) | AArch64 EL0; Sv48 page tables; events SYSCALL/FAULT/... |
-| JS host | `unkernel/js/core` | WASI subset + `unkernel.*` imports; banner export generalised |
+| JS host | `host/core.mjs` | WASI console, clock, initrd and JSPI thread switching |
 | XNU MI code | `xnu-src/` branch `wasm` | osfmk, bsd, libkern, iokit (C++), pexpert, security |
 | XNU MD code | `xnu-src/osfmk/wasm`, `bsd/wasm`, `pexpert/wasm` | new; user ABI copied from arm64 |
 | Build | `scripts/kbuild.py` | our own driver: parses `*/conf/files` + options, runs MIG and `makesyscalls.sh`, compiles with clang `--target=wasm64`, links with wasm-ld, lowers with Binaryen |
-| User space | `userland/` | mini libc (Apple Libc sources + our syscall stubs), mini dyld, zsh, bash, neofetch, a few BSD tools |
+| User space | `userland/` | musl for Darwin, static Mach-O binaries, zsh, Bash, BusyBox and neofetch |
 
 ## Design notes
 
@@ -52,21 +52,11 @@ the JS host are reused.
   version, ncpus, page size, time base fields; no PFZ.
 
 ### Host contract (fixed: this is what makes the browser page work)
-The kernel speaks unkernel's host contract unchanged, the way
-freebsd-unkernel's does, so `unkernel/js/core` (Node) and `unkernel/js/web`
-(browser) host it without changes:
-- exports `_start`, `ret_from_fork`, `kw_resume`, `wasm_host_irqs`,
-  a banner, `_end`, `__heap_base`; memory imported;
-- imports: WASI preview1 (console on fd 0/1, clock, `poll_oneoff` for idle),
-  `wasm_switch_to` (JSPI), and the `unkernel.*` / `wasm_driver_*` device
-  imports with the same IRQ bit numbers (block, console size, later net);
-- `wasm_dump_stacktrace` for panics.
-
-The page (`web/`, Vite + xterm.js) mirrors freebsd-unkernel's `web/`: it
-imports unkernel's SDK from source, fetches `kernel.wasm` and the root image
-relative to the page, and `scripts/deploy-pages.sh` publishes the built
-site to the `gh-pages` branch (kernel only from committed, public sources).
-The project page in `docs/` is replaced by the boot page at that point.
+`host/core.mjs` supplies memory64, JSPI thread switching and the WASI calls
+used by the kernel for the console, clock, idle wait and initrd.
+`host/node.mjs` connects it to a terminal. The browser runs the same host in
+a Web Worker and connects it to xterm.js. GitHub Actions stages the console
+and the two boot images for GitHub Pages.
 
 ### Kernel
 - Kernel runs in the direct map (VA = PA = linear memory), like unkernel.
@@ -85,18 +75,8 @@ The project page in `docs/` is replaced by the boot page at that point.
   platform expert is a minimal wasm one.
 
 ### User space
-- `ld64.lld` cannot make static executables (`-static` is ignored), so
-  every binary is a normal PIE with `LC_LOAD_DYLINKER`, and we ship a small
-  `/usr/lib/dyld` (rebases + binds against our `libSystem.B.dylib`).
 
-## Phases
-
-0. Toolchain spike: MIG + generated sources, MI files compile for wasm64,
-   list of undefined MD symbols at link.
-1. Kernel boots to `bsd_init` / mountroot under Node (no user space).
-2. User space on kwemu: mini dyld + libc, `/sbin/launchd` stand-in runs a
-   static test; fork/exec/signals/mmap.
-3. zsh interactive on the console; bash + neofetch.
-4. Browser page on GitHub Pages (the same kernel and root image; the page
-   is brought up as soon as phase 1 prints a boot log under Node, since
-   the browser host is the same SDK).
+The guest tools link statically against musl's Darwin ABI port.
+`ld64.lld` emits a Mach-O executable which `scripts/macho-static.py` converts
+to a static executable with an `LC_UNIXTHREAD` entry. A small PID 1 attaches
+the console and restarts the zsh login shell when it exits.

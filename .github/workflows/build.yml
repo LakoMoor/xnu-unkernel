@@ -1,0 +1,87 @@
+name: Build XNU on Linux
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.11.0'
+      - name: Install build tools
+        run: |
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc >/dev/null
+          echo 'deb https://apt.llvm.org/noble/ llvm-toolchain-noble-23 main' | sudo tee /etc/apt/sources.list.d/llvm.list >/dev/null
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-23 llvm-23 lld-23 bison flex build-essential
+          cd "$RUNNER_TEMP"
+          curl -fsSLO https://ziglang.org/download/0.16.0/zig-x86_64-linux-0.16.0.tar.xz
+          echo '70e49664a74374b48b51e6f3fdfbf437f6395d42509050588bd49abe52ba3d00  zig-x86_64-linux-0.16.0.tar.xz' | sha256sum -c
+          tar xf zig-x86_64-linux-0.16.0.tar.xz
+          curl -fsSLO https://github.com/WebAssembly/binaryen/releases/download/version_133/binaryen-version_133-x86_64-linux.tar.gz
+          echo '2dc9c7813f5375db93d96ead4b78222fcc3e2677bbb832297af4797782a37489  binaryen-version_133-x86_64-linux.tar.gz' | sha256sum -c
+          tar xf binaryen-version_133-x86_64-linux.tar.gz
+          echo "$RUNNER_TEMP/zig-x86_64-linux-0.16.0" >> "$GITHUB_PATH"
+          echo "$RUNNER_TEMP/binaryen-version_133/bin" >> "$GITHUB_PATH"
+          echo "/usr/lib/llvm-23/bin" >> "$GITHUB_PATH"
+          echo "LLVM=/usr/lib/llvm-23/bin" >> "$GITHUB_ENV"
+      - name: Build kernel and guest from source
+        run: |
+          export SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)
+          sh scripts/fetch.sh
+          sh scripts/build-mig.sh
+          (cd unkernel && zig build -Dkwemu-jit=true)
+          python3 scripts/kbuild.py
+          python3 scripts/build-userland.py
+      - name: Boot XNU and run neofetch
+        run: python3 scripts/smoke-node.py
+      - name: Stage browser console
+        run: |
+          npm ci --prefix web --ignore-scripts
+          sh scripts/build-pages.sh
+          sh scripts/package-source.sh build/pages/source.tar.gz
+      - name: Upload Node release bundle
+        run: |
+          tar -czf build/xnu-unkernel-node.tar.gz host build/kernel/xnu.wasm build/rootfs.cpio
+      - uses: actions/upload-artifact@v4
+        with:
+          name: xnu-release
+          path: |
+            build/xnu-unkernel-node.tar.gz
+            build/pages/source.tar.gz
+      - uses: actions/upload-pages-artifact@v3
+        if: github.ref == 'refs/heads/main'
+        with:
+          path: build/pages
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: build-logs
+          path: |
+            build/kernel/logs
+            build/guest-ports/**/*.log
+            build/userland/musl/compile.log
+
+  deploy:
+    if: github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: ubuntu-24.04
+    concurrency:
+      group: pages
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/deploy-pages@v4
+        id: deployment

@@ -1,0 +1,67 @@
+From 8a947746c3d4aa343ef5d47f592e0c2dd9f6c1c4 Mon Sep 17 00:00:00 2001
+From: xnu-unkernel <xnu-unkernel@localhost>
+Date: Wed, 2 Dec 2026 12:07:46 +0300
+Subject: [PATCH] wasm: reserve kwemu memory before the VM starts
+
+---
+ osfmk/wasm/trap.c | 21 ++++++---------------
+ 1 file changed, 6 insertions(+), 15 deletions(-)
+
+diff --git a/osfmk/wasm/trap.c b/osfmk/wasm/trap.c
+index 5088ac2..2402bcb 100644
+--- a/osfmk/wasm/trap.c
++++ b/osfmk/wasm/trap.c
+@@ -64,19 +64,11 @@ static uint64_t wasm_user_isa;
+ 
+ 
+ 
+-/* The emulator's per-CPU state; first user thread or boot, whichever first. */
+-static void
++/* Reserve the emulator's large contiguous arena before the VM starts. */
++__startup_func static void
+ wasm_kw_cpu_init(void)
+ {
+-	kern_return_t kr;
+-	vm_offset_t addr;
+-
+-	kr = kmem_alloc(kernel_map, &addr, KW_CPU_SIZE,
+-	    KMA_KOBJECT | KMA_PERMANENT | KMA_ZERO | KMA_NOFAIL, VM_KERN_MEMORY_CPU);
+-	if (kr != KERN_SUCCESS) {
+-		panic("wasm: no memory for the AArch64 emulator");
+-	}
+-	struct kw_cpu *cpu = (struct kw_cpu *)addr;
++	struct kw_cpu *cpu = pmap_steal_memory(KW_CPU_SIZE, PAGE_SIZE);
+ 	kw_cpu_init(cpu);
+ 	cpu->phys_base = 0;
+ 	cpu->irq_pending = &wasm_host_irqs;
+@@ -84,6 +76,7 @@ wasm_kw_cpu_init(void)
+ 	wasm_kw_cpu = cpu;
+ 	kprintf("wasm: kwemu ABI %u, ISA features 0x%llx\n", kw_abi_version(), wasm_user_isa);
+ }
++STARTUP(PMAP_STEAL, STARTUP_RANK_MIDDLE, wasm_kw_cpu_init);
+ 
+ uint64_t
+ wasm_user_isa_features(void)
+@@ -308,9 +301,6 @@ wasm_user_loop(void)
+ {
+ 	thread_t thread = current_thread();
+ 
+-	if (wasm_kw_cpu == NULL) {
+-		wasm_kw_cpu_init();
+-	}
+ 	thread->machine.wasm_flags |= WASM_THREAD_IN_LOOP;
+ 	thread->machine.wasm_flags &= ~WASM_THREAD_STACK_BASE;
+ 
+@@ -332,10 +322,11 @@ wasm_user_loop(void)
+ 		kw_clear_reservation(cpu);
+ 		cpu->budget = WASM_USER_BUDGET;
+ 		kind = kw_run(cpu, regs);
++		struct kw_event event = cpu->ev;
+ 		kw_to_state(thread, regs);
+ 
+ 		ml_set_interrupts_enabled(TRUE);
+-		user_event(thread, state, &cpu->ev, kind);
++		user_event(thread, state, &event, kind);
+ 	}
+ }
+ 

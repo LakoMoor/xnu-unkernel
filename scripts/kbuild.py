@@ -326,6 +326,10 @@ def step_compile(only=None):
     with open(os.path.join(logd, "failed.txt"), "w") as f:
         f.write("\n".join(failed) + "\n")
     print("compile: %d ok, %d failed (logs/compile.log)" % (ok, bad))
+    if not work:
+        sys.exit("compile: no sources matched")
+    if bad:
+        sys.exit(1)
 
 
 # The host contract (unkernel js/core/kernel.ts): env.memory (memory64)
@@ -386,11 +390,15 @@ def step_link():
 
 
 def main():
-    steps = sys.argv[1:] or ["config", "gen", "compile"]
+    steps = sys.argv[1:]
+    if not steps:
+        steps = ["config", "gen", "compile", "link"]
     only = None
     if "compile" in steps and steps.index("compile") + 1 < len(steps):
-        only = steps[steps.index("compile") + 1:]
-        steps = steps[:steps.index("compile") + 1]
+        end = steps.index("compile") + 1
+        if steps[end:] != ["link"]:
+            only = steps[end:]
+            steps = steps[:end]
     for s in steps:
         if s == "config":
             step_config()

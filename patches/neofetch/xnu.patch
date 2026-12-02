@@ -1,0 +1,51 @@
+--- a/neofetch
++++ b/neofetch
+@@ -1,4 +1,4 @@
+-#!/usr/bin/env bash
++#!/bin/bash
+ # vim: noai:ts=4:sw=4:expandtab
+ # shellcheck source=/dev/null
+ # shellcheck disable=2009
+@@ -954,6 +954,8 @@
+     [[ $distro ]] && return
+ 
+     case $os in
++        XNU) distro="XNU unkernel" ;;
++
+         Linux|BSD|MINIX)
+             if [[ -f /bedrock/etc/bedrock-release && $PATH == */bedrock/cross/* ]]; then
+                 case $distro_shorthand in
+@@ -1398,7 +1400,7 @@
+             fi
+         ;;
+ 
+-        "Mac OS X"|"macOS"|"iPhone OS"|BSD|FreeMiNT)
++        "Mac OS X"|"macOS"|"iPhone OS"|BSD|FreeMiNT|XNU)
+             boot=$(sysctl -n kern.boottime)
+             boot=${boot/\{ sec = }
+             boot=${boot/,*}
+@@ -2536,6 +2538,13 @@
+ 
+ get_memory() {
+     case $os in
++        XNU)
++            local bytes
++            bytes=$(sysctl -n hw.memsize) || return
++            memory="$((bytes / 1024 / 1024)) MiB"
++            return
++        ;;
++
+         "Linux" | "Windows")
+             # MemUsed = Memtotal + Shmem - MemFree - Buffers - Cached - SReclaimable
+             # Source: https://github.com/KittyKatt/screenFetch/issues/386#issuecomment-249312716
+@@ -4677,7 +4686,9 @@
+     kernel_version="${uname[1]}"
+     kernel_machine="${uname[2]}"
+ 
+-    if [[ "$kernel_name" == "Darwin" ]]; then
++    if [[ "$kernel_name" == "Darwin" && ! -r /System/Library/CoreServices/SystemVersion.plist ]]; then
++        darwin_name=XNU
++    elif [[ "$kernel_name" == "Darwin" ]]; then
+         IFS=$'\n' read -d "" -ra sw_vers <<< "$(awk -F'<|>' '/key|string/ {print $3}' \
+                             "/System/Library/CoreServices/SystemVersion.plist")"
+         for ((i=0;i<${#sw_vers[@]};i+=2)) {

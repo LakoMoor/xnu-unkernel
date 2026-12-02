@@ -45,16 +45,35 @@ while [ $# -gt 0 ]; do
 		n=$((n + 1)); o="$tmp/$n.o"
 		$CC $cflags -c "$a" -o "$o"
 		objs="$objs $o" ;;
-	*.o|*.a) objs="$objs $a" ;;
+	*.o|*.a)
+		# a thin archive from xnu-ld (ld -r): all of it, as ld -r would
+		if [ "$(head -c 7 "$a" 2>/dev/null)" = "!<thin>" ]; then
+			objs="$objs -force_load $a"
+		else
+			objs="$objs $a"
+		fi ;;
 	-l*) libs="$libs $a" ;;
 	-L*) libs="$libs $a" ;;
-	-Wl,*) libs="$libs $(echo "${a#-Wl,}" | tr ',' ' ')" ;;
-	-static|-s|-rdynamic|-pthread|-shared|-pie|-no-pie) ;;
+	-Wl,*)
+		# GNU ld options that ld64 does not have
+		case "$a" in
+		-Wl,--sort-section,*|-Wl,-Map,*|-Wl,-z,*|-Wl,-soname,*|-Wl,--version-script,*) ;;
+		*)
+			for o in $(echo "${a#-Wl,}" | tr ',' ' '); do
+				case "$o" in
+				--gc-sections|--sort-common|--start-group|--end-group|--warn-common|--verbose|\
+				--as-needed|--no-as-needed|-O1|-O2|--hash-style=*|--build-id*|-E|--export-dynamic|\
+				--no-undefined|-static|-Bstatic|-Bdynamic|--whole-archive|--no-whole-archive) ;;
+				*) libs="$libs $o" ;;
+				esac
+			done ;;
+		esac ;;
+	-static|-s|-rdynamic|-pthread|-shared|-pie|-no-pie|-nostdlib|-static-libgcc) ;;
 	*) cflags="$cflags $a" ;;
 	esac
 done
-rt=$RES/lib/darwin/libclang_rt.osx.a
-[ -f "$rt" ] || rt=$SYSROOT/lib/libclang_rt.builtins.a
+rt=$SYSROOT/lib/libclang_rt.builtins.a
+[ -f "$rt" ] || rt=$RES/lib/darwin/libclang_rt.osx.a
 [ -f "$rt" ] || rt=
 "$LD64" -arch arm64 -platform_version macos 11.0 11.0 -e _start -headerpad 0x400 \
 	-dead_strip -o "$tmp/out.dyn" "$SYSROOT/lib/crt1.o" $objs -L"$SYSROOT/lib" $libs -lc $rt

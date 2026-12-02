@@ -1,0 +1,38 @@
+From 41c88d0645a0be74ee075ae9017900c017bcf3ea Mon Sep 17 00:00:00 2001
+From: xnu-unkernel <xnu-unkernel@localhost>
+Date: Wed, 2 Dec 2026 12:07:46 +0300
+Subject: [PATCH] wasm: take identity pages from their current allocation batch
+
+---
+ osfmk/vm/vm_kern.c | 18 ++++++++++++++++--
+ 1 file changed, 16 insertions(+), 2 deletions(-)
+
+diff --git a/osfmk/vm/vm_kern.c b/osfmk/vm/vm_kern.c
+index b88dfb6..98cf401 100644
+--- a/osfmk/vm/vm_kern.c
++++ b/osfmk/vm/vm_kern.c
+@@ -1651,8 +1651,22 @@ kernel_memory_populate_object_and_unlock(
+ 		page_list = mem->vmp_snext;
+ 		mem->vmp_snext = NULL;
+ #if __wasm__
+-		/* kernel VA == PA: the page behind this address, not any page */
+-		mem = vm_page_claim_identity((ppnum_t)atop(addr + pg_offset), mem);
++		/* A page already reserved in this batch cannot be reclaimed. */
++		ppnum_t target = (ppnum_t)atop(addr + pg_offset);
++		if (VM_PAGE_GET_PHYS_PAGE(mem) != target) {
++			vm_page_t *next = &page_list;
++			while (*next && VM_PAGE_GET_PHYS_PAGE(*next) != target) {
++				next = &(*next)->vmp_snext;
++			}
++			if (*next) {
++				vm_page_t reserved = *next;
++				mem->vmp_snext = reserved->vmp_snext;
++				*next = mem;
++				mem = reserved;
++			} else {
++				mem = vm_page_claim_identity(target, mem);
++			}
++		}
+ 		mem->vmp_snext = NULL;
+ #endif
+ 

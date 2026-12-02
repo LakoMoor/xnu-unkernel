@@ -7,7 +7,9 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 src=$root/tools/bootstrap_cmds
 out=$root/tools/mig
 CC=${CC:-cc}
-[ -d "$src" ] || git clone -q --depth 1 https://github.com/apple-oss-distributions/bootstrap_cmds "$src"
+BOOTSTRAP_CMDS_TAG=${BOOTSTRAP_CMDS_TAG:-bootstrap_cmds-138}
+[ -d "$src" ] || git clone -q --depth 1 --branch "$BOOTSTRAP_CMDS_TAG" \
+    https://github.com/apple-oss-distributions/bootstrap_cmds "$src"
 mkdir -p "$out"
 cd "$src/migcom.tproj"
 bison -y -d parser.y -o "$out/y.tab.c"

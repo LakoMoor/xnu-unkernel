@@ -33,6 +33,8 @@ TARGET = "arm64-apple-macos11"
 
 # not for XNU (or not yet): Linux interfaces, the dynamic linker, SysV IPC
 EXCLUDE_DIRS = {"ldso", "linux", "ipc", "mq", "aio"}
+# what of src/linux works on XNU too (same syscall, or a darwin override)
+LINUX_KEEP = {"wait3", "wait4", "flock", "chroot", "setgroups", "utimes", "settimeofday"}
 EXCLUDE = {
     # Linux-only or replaced as a whole
     "src/env/__libc_start_main.c" if False else "",
@@ -99,7 +101,11 @@ def sources():
     src = os.path.join(MUSL, "src")
     for d in sorted(os.listdir(src)):
         dp = os.path.join(src, d)
-        if not os.path.isdir(dp) or d in EXCLUDE_DIRS or d in ("include", "internal"):
+        if not os.path.isdir(dp) or d in ("include", "internal"):
+            continue
+        if d in EXCLUDE_DIRS:
+            if d == "linux":
+                srcs += [os.path.join(dp, n + ".c") for n in sorted(LINUX_KEEP)]
             continue
         darwin = os.path.join(dp, "darwin")
         aarch = os.path.join(dp, "aarch64")

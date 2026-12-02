@@ -1,0 +1,76 @@
+From feeebd1b3f2116d505a751804e56aec8986f34b9 Mon Sep 17 00:00:00 2001
+From: xnu-unkernel <xnu-unkernel@localhost>
+Date: Wed, 2 Dec 2026 11:52:10 +0300
+Subject: [PATCH] Provide libc entry points required by the guest ports
+
+---
+ src/misc/darwin/getrandom.c        | 17 +++++++++++++++++
+ src/misc/darwin/sethostname.c      |  9 +++++++++
+ src/string/darwin/memset_pattern.c | 18 ++++++++++++++++++
+ 3 files changed, 44 insertions(+)
+ create mode 100644 src/misc/darwin/getrandom.c
+ create mode 100644 src/misc/darwin/sethostname.c
+ create mode 100644 src/string/darwin/memset_pattern.c
+
+diff --git a/src/misc/darwin/getrandom.c b/src/misc/darwin/getrandom.c
+new file mode 100644
+index 0000000..d8a37f3
+--- /dev/null
++++ b/src/misc/darwin/getrandom.c
+@@ -0,0 +1,17 @@
++#include <sys/random.h>
++#include <errno.h>
++#include "syscall.h"
++
++/* XNU has getentropy(2) (at most 256 bytes a call) */
++ssize_t getrandom(void *buf, size_t buflen, unsigned flags)
++{
++	size_t done = 0;
++	(void)flags;
++	while (done < buflen) {
++		size_t n = buflen - done > 256 ? 256 : buflen - done;
++		long r = __syscall(SYS_getentropy, (char *)buf + done, n);
++		if (r < 0) return done ? (ssize_t)done : __syscall_ret(r);
++		done += n;
++	}
++	return done;
++}
+diff --git a/src/misc/darwin/sethostname.c b/src/misc/darwin/sethostname.c
+new file mode 100644
+index 0000000..3db60eb
+--- /dev/null
++++ b/src/misc/darwin/sethostname.c
+@@ -0,0 +1,9 @@
++#define _GNU_SOURCE
++#include <unistd.h>
++#include "darwin.h"
++
++int sethostname(const char *name, size_t len)
++{
++	int mib[2] = { 1, 10 };         /* kern.hostname */
++	return __darwin_sysctl(mib, 2, 0, 0, (void *)name, len);
++}
+diff --git a/src/string/darwin/memset_pattern.c b/src/string/darwin/memset_pattern.c
+new file mode 100644
+index 0000000..1a613e5
+--- /dev/null
++++ b/src/string/darwin/memset_pattern.c
+@@ -0,0 +1,18 @@
++/* Apple libc extensions that clang emits for Darwin targets */
++#include <stddef.h>
++#include <string.h>
++
++static void fill(void *b, const void *pat, size_t plen, size_t len)
++{
++	unsigned char *d = b;
++	while (len >= plen) {
++		memcpy(d, pat, plen);
++		d += plen;
++		len -= plen;
++	}
++	memcpy(d, pat, len);
++}
++
++void memset_pattern4(void *b, const void *pat, size_t len) { fill(b, pat, 4, len); }
++void memset_pattern8(void *b, const void *pat, size_t len) { fill(b, pat, 8, len); }
++void memset_pattern16(void *b, const void *pat, size_t len) { fill(b, pat, 16, len); }

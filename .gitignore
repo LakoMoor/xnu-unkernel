@@ -1,5 +1,7 @@
 unkernel/
 xnu-src/
-tools/
+/tools/
 build/
 __pycache__/
+
+/web/node_modules/
