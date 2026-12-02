@@ -9,7 +9,7 @@ import sys
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
-CHECK = b"uname -s; bash --version | head -1; neofetch --stdout; print $ZSH_VERSION XNU_SMOKE_OK\n"
+CHECK = b"uname -s; bash --version | head -1; neofetch; print $ZSH_VERSION XNU_SMOKE_OK\n"
 EXPECTED = (b"\nDarwin\r", b"GNU bash, version 5.2", b"OS: XNU unkernel", b"MiB", b"5.9 XNU_SMOKE_OK")
 
 

@@ -49,3 +49,15 @@
          IFS=$'\n' read -d "" -ra sw_vers <<< "$(awk -F'<|>' '/key|string/ {print $3}' \
                              "/System/Library/CoreServices/SystemVersion.plist")"
          for ((i=0;i<${#sw_vers[@]};i+=2)) {
+@@ -10527,6 +10538,11 @@
+     # Load default config.
+     eval "$config"
+ 
++    # Use the compact output for a plain invocation on the XNU console.
++    if [[ $os == XNU && $# == 0 ]]; then
++        set -- --stdout
++    fi
++
+     get_args "$@"
+     [[ $verbose != on ]] && exec 2>/dev/null
+     get_simple "$@"
