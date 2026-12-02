@@ -141,8 +141,10 @@ def main():
     run(target_ncurses, "fallback", make, "-C", "ncurses", "./fallback.c", env=ncurses_env)
     fallback = target_ncurses / "ncurses/fallback.c"
     # infocmp -E emits short arrays even for wide ncurses, whose TERMTYPE2 uses int.
-    fallback.write_text(re.sub(r"^static (const )?short (\w+_number_data)",
-                               r"static \1int \2", fallback.read_text(), flags=re.M))
+    generated = fallback.read_text()
+    fixed = re.sub(r"^static (const )?short (\w+_number_data)", r"static \1int \2", generated, flags=re.M)
+    if fixed != generated:
+        fallback.write_text(fixed)
     run(target_ncurses, "make", *parallel, "libs", env=ncurses_env)
     stage = target_ncurses / "stage"
     run(target_ncurses, "install", make, "install.libs", "install.includes", f"DESTDIR={stage}", env=ncurses_env)

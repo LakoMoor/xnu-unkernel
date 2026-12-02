@@ -31,6 +31,7 @@ def main():
     ap.add_argument("--dev", action="append", default=[],
                     help="NAME:c|b:MAJOR:MINOR:MODE, e.g. dev/console:c:0:0:600")
     a = ap.parse_args()
+    epoch = os.environ.get("SOURCE_DATE_EPOCH")
 
     entries = []
     for dirpath, dirnames, filenames in os.walk(a.root, followlinks=False):
@@ -60,7 +61,7 @@ def main():
             p = os.path.join(a.root, rel)
             st = os.lstat(p)
             uid, gid = (st.st_uid, st.st_gid) if a.keep_owner else (0, 0)
-            mt = int(st.st_mtime)
+            mt = int(epoch) if epoch is not None else int(st.st_mtime)
             if stat.S_ISLNK(st.st_mode):
                 put(rel, st.st_mode, os.readlink(p).encode(), uid, gid, mt)
             elif stat.S_ISDIR(st.st_mode):

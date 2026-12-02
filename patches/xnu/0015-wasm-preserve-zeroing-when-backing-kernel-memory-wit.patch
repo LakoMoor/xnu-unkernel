@@ -1,0 +1,25 @@
+From b842099a3c3b3c68a855b596709c8de67f9bb840 Mon Sep 17 00:00:00 2001
+From: xnu-unkernel <xnu-unkernel@localhost>
+Date: Wed, 2 Dec 2026 12:10:25 +0300
+Subject: [PATCH] wasm: preserve zeroing when backing kernel memory with
+ identity pages
+
+---
+ osfmk/vm/vm_kern.c | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/osfmk/vm/vm_kern.c b/osfmk/vm/vm_kern.c
+index 98cf401..ed1935c 100644
+--- a/osfmk/vm/vm_kern.c
++++ b/osfmk/vm/vm_kern.c
+@@ -1665,6 +1665,10 @@ kernel_memory_populate_object_and_unlock(
+ 				mem = reserved;
+ 			} else {
+ 				mem = vm_page_claim_identity(target, mem);
++				/* vm_page_alloc_list() zeroed the page we just replaced. */
++				if (flags & (KMA_ZERO | KMA_NOENCRYPT)) {
++					pmap_zero_page(target);
++				}
+ 			}
+ 		}
+ 		mem->vmp_snext = NULL;
