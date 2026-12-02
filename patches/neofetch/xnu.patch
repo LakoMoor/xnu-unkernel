@@ -49,15 +49,59 @@
          IFS=$'\n' read -d "" -ra sw_vers <<< "$(awk -F'<|>' '/key|string/ {print $3}' \
                              "/System/Library/CoreServices/SystemVersion.plist")"
          for ((i=0;i<${#sw_vers[@]};i+=2)) {
-@@ -10527,6 +10538,11 @@
+@@ -10520,12 +10531,55 @@
+     }
+ }
+ 
++# XNU's console layout prints each row once. The general ASCII backend
++# repeatedly forks while formatting fields and repositions the cursor.
++xnu_console_info() {
++    get_distro
++    get_uptime
++    get_shell
++    get_memory
++
++    local -a logo=(
++        'XX   XX  NNN   NN  UU   UU'
++        ' XX XX   NNNN  NN  UU   UU'
++        '  XXX    NN NN NN  UU   UU'
++        ' XX XX   NN  NNNN  UU   UU'
++        'XX   XX  NN   NNN   UUUUU'
++    )
++    local -a palette=(39 45 81 117 153)
++    local -a details=(
++        "OS: $distro"
++        "Kernel: Darwin $kernel_version"
++        "Shell: $shell"
++        "Uptime: $uptime"
++        "Memory: ${memory:-unknown}"
++    )
++    local row title="${USER:-root}@${HOSTNAME:-localhost}"
++
++    printf '\n  %-26s  \e[1;97m%s\e[0m\n' '' "$title"
++    local divider
++    printf -v divider '%*s' "${#title}" ''
++    printf '  %-26s  \e[38;5;60m%s\e[0m\n' '' "${divider// /-}"
++    for row in "${!details[@]}"; do
++        printf '  \e[1;38;5;%sm%-26s\e[0m  %s\n' "${palette[row]}" "${logo[row]}" "${details[row]}"
++    done
++    printf '\n'
++}
++
+ main() {
+     cache_uname
+     get_os
+ 
      # Load default config.
      eval "$config"
- 
-+    # Use the compact output for a plain invocation on the XNU console.
++
 +    if [[ $os == XNU && $# == 0 ]]; then
++        if [[ -t 1 && $TERM != dumb && -z "${NO_COLOR+x}" ]]; then
++            xnu_console_info
++            return
++        fi
 +        set -- --stdout
 +    fi
-+
+ 
      get_args "$@"
      [[ $verbose != on ]] && exec 2>/dev/null
-     get_simple "$@"

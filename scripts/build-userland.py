@@ -62,14 +62,21 @@ def unpack(name, destination):
             if not matches(download):
                 raise SystemExit(f"Unexpected SHA-256 for {url}")
             download.replace(archive)
-    if destination.exists():
+    patch_path = PATCHES / name / "xnu.patch"
+    patch_bytes = patch_path.read_bytes() if patch_path.is_file() else b""
+    source_id = digest + "\n" + hashlib.sha256(patch_bytes).hexdigest() + "\n"
+    stamp = destination / ".xnu-source"
+    if stamp.is_file() and stamp.read_text() == source_id:
         return destination
     with tempfile.TemporaryDirectory(dir=OUT) as tmp:
         subprocess.run(["tar", "-xf", archive, "-C", tmp], check=True)
         (source,) = Path(tmp).iterdir()
-        if name in ("busybox", "neofetch"):
-            with (PATCHES / name / "xnu.patch").open("rb") as patch:
+        if patch_bytes:
+            with patch_path.open("rb") as patch:
                 run(source, "patch", "patch", "-p1", stdin=patch)
+        (source / stamp.name).write_text(source_id)
+        if destination.exists():
+            shutil.rmtree(destination)
         source.rename(destination)
     return destination
 

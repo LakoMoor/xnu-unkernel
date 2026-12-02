@@ -1,0 +1,50 @@
+From 2754c809eefb580f5a19cd14790ca4d32aef11e9 Mon Sep 17 00:00:00 2001
+From: xnu-unkernel <xnu-unkernel@localhost>
+Date: Wed, 2 Dec 2026 12:51:41 +0300
+Subject: [PATCH] wasm: use host calendar without waiting for an RTC
+
+---
+ iokit/Kernel/IOStartIOKit.cpp | 3 +++
+ osfmk/wasm/wasm_init.c        | 7 ++++++-
+ 2 files changed, 9 insertions(+), 1 deletion(-)
+
+diff --git a/iokit/Kernel/IOStartIOKit.cpp b/iokit/Kernel/IOStartIOKit.cpp
+index 95553a0..6995f48 100644
+--- a/iokit/Kernel/IOStartIOKit.cpp
++++ b/iokit/Kernel/IOStartIOKit.cpp
+@@ -72,6 +72,7 @@ SECURITY_READ_ONLY_LATE(static IOPlatformExpertDevice*) gRootNub;
+ void
+ IOKitInitializeTime( void )
+ {
++#if !defined(__wasm__)
+ 	mach_timespec_t         t;
+ 
+ 	t.tv_sec = 30;
+@@ -83,7 +84,9 @@ IOKitInitializeTime( void )
+ 	IOService::waitForService(
+ 		IOService::resourceMatching("IONVRAM"), &t );
+ #endif
++#endif /* !defined(__wasm__) */
+ 
++	/* On wasm the calendar reads the host's wall clock through WASI. */
+ 	clock_initialize_calendar();
+ }
+ 
+diff --git a/osfmk/wasm/wasm_init.c b/osfmk/wasm/wasm_init.c
+index 89917a6..aebe1e6 100644
+--- a/osfmk/wasm/wasm_init.c
++++ b/osfmk/wasm/wasm_init.c
+@@ -214,7 +214,12 @@ wasm_init(void)
+ 	boot_args *args;
+ 	thread_t thread;
+ 
+-#define BOOTMARK(s) do { if (wasm_boot_trace) wasm_console_write("[" s "]\n", sizeof(s) + 2); } while (0)
++#define BOOTMARK(s) do { \
++	if (wasm_boot_trace) { \
++		const char mark[] = "[" s "]\r\n"; \
++		wasm_console_write(mark, sizeof(mark) - 1); \
++	} \
++} while (0)
+ 	BOOTMARK("wasm_init");
+ 	args = PE_wasm_boot_args(wasm_memory_bytes(), round_page((uint64_t)(uintptr_t)__heap_base));
+ 
