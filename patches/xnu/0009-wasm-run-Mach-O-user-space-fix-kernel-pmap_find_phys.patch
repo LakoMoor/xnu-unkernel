@@ -1,0 +1,205 @@
+From a75b3daffd7df4e00cf7f8bcb6b95f7f72fd37fe Mon Sep 17 00:00:00 2001
+From: xnu-unkernel <xnu-unkernel@localhost>
+Date: Wed, 2 Dec 2026 11:00:16 +0300
+Subject: [PATCH 9/9] wasm: run Mach-O user space; fix kernel pmap_find_phys
+ and page claims
+
+pmap_find_phys(kernel_pmap) reported every address as mapped, so
+zone_meta_populate() never populated metadata pages and they were later
+handed out as free pages (the intermittent zone index panics).  A bitmap
+now records the managed pages the kernel maps.  vm_page_claim_identity()
+takes pages out of the per-CPU free cache.  pmap_switch_user() sets
+thread->map (exec copied strings out through the old map).  Static
+executables and the arm64 shared region are allowed on wasm.
+---
+ bsd/kern/mach_loader.c      |  2 +-
+ osfmk/vm/vm_resident.c      | 43 ++++++++++++++++++++++++++++++
+ osfmk/vm/vm_shared_region.c |  2 +-
+ osfmk/wasm/pmap.c           | 52 ++++++++++++++++++++++++++++++++++++-
+ 4 files changed, 96 insertions(+), 3 deletions(-)
+
+diff --git a/bsd/kern/mach_loader.c b/bsd/kern/mach_loader.c
+index 2c16ff7..288f183 100644
+--- a/bsd/kern/mach_loader.c
++++ b/bsd/kern/mach_loader.c
+@@ -1341,7 +1341,7 @@ parse_machfile(
+ #endif /* CONFIG_X86_64_COMPAT */
+ 		} else {
+ 			/* Check properties of static executables (disallowed except for development) */
+-#if !(DEVELOPMENT || DEBUG)
++#if !(DEVELOPMENT || DEBUG) && !defined(__wasm__)
+ 			return LOAD_FAILURE;
+ #endif
+ 		}
+diff --git a/osfmk/vm/vm_resident.c b/osfmk/vm/vm_resident.c
+index e4ceab6..85b7300 100644
+--- a/osfmk/vm/vm_resident.c
++++ b/osfmk/vm/vm_resident.c
+@@ -7814,6 +7814,43 @@ vm_page_relocate(
+  * pages, which can move unless wired.  Returns a page in the state
+  * vm_page_grab() leaves one in.
+  */
++/*
++ * Take m out of a CPU's cache of free pages (vm_page_grab()'s magazine or
++ * its zero-filled page).  The free page lock is held; wasm has one CPU, so
++ * nothing else walks these lists meanwhile.
++ */
++static bool
++vm_page_claim_from_cpu_cache(vm_page_t m)
++{
++	bool found = false;
++
++	disable_preemption();
++	percpu_foreach(vmp_pcpu, vm_page_pcpu) {
++		if (vmp_pcpu->free_zero_page == m) {
++			vmp_pcpu->free_zero_page = VM_PAGE_NULL;
++			found = true;
++		} else {
++			for (vm_page_t *pp = &vmp_pcpu->free_pages; *pp; pp = &NEXT_PAGE(*pp)) {
++				if (*pp == m) {
++					*pp = NEXT_PAGE(m);
++					found = true;
++					break;
++				}
++			}
++		}
++		if (found) {
++			counter_dec_preemption_disabled(&vm_cpu_free_count);
++			break;
++		}
++	}
++	enable_preemption();
++	if (found) {
++		VM_PAGE_ZERO_PAGEQ_ENTRY(m);
++		vm_page_grab_finalize(VM_PAGE_GRAB_OPTIONS_NONE, m);
++	}
++	return found;
++}
++
+ vm_page_t
+ vm_page_claim_identity(ppnum_t pnum, vm_page_t spare)
+ {
+@@ -7835,6 +7872,12 @@ vm_page_claim_identity(ppnum_t pnum, vm_page_t spare)
+ 			vm_page_unlock_queues();
+ 			break;
+ 		}
++		if (m->vmp_q_state == VM_PAGE_ON_FREE_LOCAL_Q &&
++		    vm_page_claim_from_cpu_cache(m)) {
++			vm_free_page_unlock();
++			vm_page_unlock_queues();
++			break;
++		}
+ 		vm_free_page_unlock();
+ 
+ 		vm_object_t object = VM_PAGE_OBJECT(m);
+diff --git a/osfmk/vm/vm_shared_region.c b/osfmk/vm/vm_shared_region.c
+index 1df1e8a..1ff79b4 100644
+--- a/osfmk/vm/vm_shared_region.c
++++ b/osfmk/vm/vm_shared_region.c
+@@ -700,7 +700,7 @@ vm_shared_region_create(
+ 	/* figure out the correct settings for the desired environment */
+ 	if (is_64bit) {
+ 		switch (cputype) {
+-#if defined(__arm64__)
++#if defined(__arm64__) || defined(__wasm__)
+ 		case CPU_TYPE_ARM64:
+ 			base_address = SHARED_REGION_BASE_ARM64;
+ 			size = SHARED_REGION_SIZE_ARM64;
+diff --git a/osfmk/wasm/pmap.c b/osfmk/wasm/pmap.c
+index ee06573..09867a3 100644
+--- a/osfmk/wasm/pmap.c
++++ b/osfmk/wasm/pmap.c
+@@ -120,6 +120,42 @@ pn_managed(ppnum_t pn)
+ 	return pn != 0 && pn < pmap_npages && pv_head != NULL;
+ }
+ 
++/*
++ * Which managed pages the kernel maps (at their identity address): set by
++ * pmap_enter(kernel_pmap), cleared by pmap_remove(kernel_pmap).  Lets
++ * pmap_find_phys(kernel_pmap) tell populated kernel memory from a free
++ * page that merely has the same address (zone_meta_populate() and others
++ * rely on it).  Pages below vm_pages_first_pnum (the kernel, what
++ * pmap_steal_memory() took) are always mapped.
++ */
++static uint64_t *kmapped;
++extern ppnum_t vm_pages_first_pnum;
++
++static inline void
++kmapped_set(ppnum_t pn, bool on)
++{
++	if (pn >= pmap_npages) {
++		return;
++	}
++	if (on) {
++		os_atomic_or(&kmapped[pn / 64], 1ULL << (pn % 64), relaxed);
++	} else {
++		os_atomic_andnot(&kmapped[pn / 64], 1ULL << (pn % 64), relaxed);
++	}
++}
++
++static inline bool
++kmapped_test(ppnum_t pn)
++{
++	if (pn == 0 || pn >= pmap_npages) {
++		return false;
++	}
++	if (vm_pages_first_pnum == 0 || pn < vm_pages_first_pnum) {
++		return true;
++	}
++	return (os_atomic_load(&kmapped[pn / 64], relaxed) >> (pn % 64)) & 1;
++}
++
+ static inline void
+ pmap_lock_all(void)
+ {
+@@ -181,6 +217,10 @@ pmap_bootstrap(vm_offset_t first_free)
+ 	pp_attr = (uint8_t *)first_avail;
+ 	bzero(pp_attr, sz);
+ 	first_avail += sz;
++	sz = round_page((pmap_npages + 63) / 64 * sizeof(uint64_t));
++	kmapped = (uint64_t *)first_avail;
++	bzero(kmapped, sz);
++	first_avail += sz;
+ 
+ 	avail_start = first_avail;
+ 	avail_end = trunc_page(mem_size);
+@@ -730,6 +770,7 @@ pmap_switch(pmap_t pmap, thread_t thread)
+ void
+ pmap_switch_user(thread_t th, vm_map_t map)
+ {
++	th->map = map;
+ 	pmap_switch(map->pmap, th);
+ }
+ 
+@@ -778,6 +819,7 @@ pmap_enter_options_addr(pmap_t pmap, vm_map_offset_t v, pmap_paddr_t pa,
+ 
+ 	if (pmap == kernel_pmap) {
+ 		if (v == ptoa(pn)) {
++			kmapped_set(pn, true);
+ 			return KERN_SUCCESS;
+ 		}
+ 		return kalias_enter(v, pn, options);
+@@ -888,6 +930,9 @@ pmap_remove_options(pmap_t pmap, vm_map_offset_t s, vm_map_offset_t e, int optio
+ 		if (kalias_count != 0) {
+ 			kalias_remove(s, e);
+ 		}
++		for (vm_map_offset_t va = trunc_page(s); va < e; va += PAGE_SIZE) {
++			kmapped_set((ppnum_t)atop(va), false);
++		}
+ 		return;
+ 	}
+ 	pmap_lock_all();
+@@ -1074,7 +1119,12 @@ pmap_find_phys(pmap_t pmap, addr64_t va)
+ 	ppnum_t pn = 0;
+ 
+ 	if (pmap == kernel_pmap) {
+-		return (ppnum_t)atop(kvtophys((vm_offset_t)va));
++		pmap_paddr_t pa = kvtophys((vm_offset_t)va);
++
++		if (pa != trunc_page(va) + (va & PAGE_MASK)) {
++			return (ppnum_t)atop(pa);      /* an alias */
++		}
++		return kmapped_test((ppnum_t)atop(va)) ? (ppnum_t)atop(va) : 0;
+ 	}
+ 	pmap_lock_all();
+ 	pte = pt_walk(pmap, va, NULL);

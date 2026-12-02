@@ -1,7 +1,7 @@
 From 0bf2fde92676e3786f4014e59b0bb76eb9286de2 Mon Sep 17 00:00:00 2001
 From: LakoMoor <lakomoor@gmail.com>
 Date: Wed, 2 Dec 2026 01:03:08 +0300
-Subject: [PATCH 3/8] wasm: osfmk/kern compiles
+Subject: [PATCH 3/9] wasm: osfmk/kern compiles
 
 Zone page packing sets the top bit by hand (kernel addresses are low),
 debug.c follows the x86 panic-buffer path, kernel backtraces of
