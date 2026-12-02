@@ -33,6 +33,12 @@ def tool(name):
 
 CLANG = tool("clang")
 CLANGXX = tool("clang++")
+WASMLD = os.environ.get("WASMLD") or (tool("wasm-ld") if LLVM and os.path.exists(tool("wasm-ld"))
+                                       else shutil.which("wasm-ld") or "wasm-ld")
+# Built in like a kext: the kernel half of libpthread (pthread.kext).
+PTHREAD_SRC = os.path.abspath(os.environ.get("PTHREAD_SRC", os.path.join(ROOT, "tools", "libpthread")))
+PTHREAD_SRCS = ["kern/kern_init.c", "kern/kern_support.c", "kern/kern_synch.c"]
+KWEMU = os.environ.get("KWEMU", os.path.join(ROOT, "unkernel", "zig-out", "lib", "libkwemu.a"))
 
 
 # ---------------------------------------------------------------- config
@@ -164,7 +170,14 @@ def step_config():
             if s.startswith("./"):
                 s = comp + "/" + s[2:]
             fixed.append(s)
+        if comp == "libkern":
+            # config/version.c.template, filled in by kgen (newvers.pl)
+            fixed.append("libkern/version.c")
         state["comps"][comp] = fixed
+    if os.path.isdir(os.path.join(PTHREAD_SRC, "kern")):
+        state["comps"]["pthread"] = ["libpthread/" + x for x in PTHREAD_SRCS]
+    else:
+        print("config: %s missing (scripts/fetch.sh): no pthread.kext" % PTHREAD_SRC)
     with open(os.path.join(OUT, "config.json"), "w") as f:
         json.dump(state, f, indent=1)
     n = sum(len(v) for v in state["comps"].values())
@@ -227,6 +240,23 @@ def cflags(state, comp, cxx):
          "-DCURRENT_MACHINE_CONFIG_LC=wasm", "-DOS_FIREHOSE_SPI=1", "-DXNU_PLATFORM_MacOSX", "-DXNU_TARGET_OS_OSX", "-D__APPLE__", "-D__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__=260000", "-DLP64",
          "-DPAGE_SIZE_FIXED", "-Dwasm", "-DWASM", "-D__WASM__",
          "-include", "wasm/wasm_platform.h", "-include", "meta_features.h"]
+    if comp == "pthread":
+        # pthread.kext: libpthread's xcodescripts/kext.xcconfig.  A kext
+        # sees the installed headers, whose XNU_KERNEL_PRIVATE parts unifdef
+        # removed: so not XNU_KERNEL_PRIVATE here.
+        f = [x for x in f if x != "-DXNU_KERNEL_PRIVATE"]
+        # its own namespace on a Mac: globals the kernel has too
+        f += ["-Dpthread_kern=pthread_kext_kern", "-Dcurrent_uthread=pthread_kext_current_uthread"]
+        # config/*.exports aliases a kext links against (wasm-ld has none)
+        f += ["-D%s=%s_external" % (n, n) for n in
+              ("vm_fault",
+               "mach_vm_allocate", "mach_vm_deallocate", "mach_vm_map")]
+        f += ["-Wno-int-conversion", "-Wno-incompatible-function-pointer-types",
+              "-Wno-incompatible-pointer-types"]
+        f += ["-D__PTHREAD_EXPOSE_INTERNALS__", "-DABSOLUTETIME_SCALAR_TYPE", "-DNEEDS_SCHED_CALL_T"]
+        f += option_defines(state) + ["-I" + PTHREAD_SRC, "-I" + os.path.join(PTHREAD_SRC, "private"),
+                                      "-I" + os.path.join(PTHREAD_SRC, "include")] + includes("bsd")
+        return f
     f += option_defines(state) + COMP_FLAGS.get(comp, []) + includes(comp)
     if cxx:
         f += ["-std=gnu++2b", "-fno-exceptions", "-fno-rtti", "-fsized-deallocation",
@@ -237,7 +267,7 @@ def cflags(state, comp, cxx):
 # ---------------------------------------------------------------- compile
 
 def obj_path(src):
-    return os.path.join(OUT, "obj", re.sub(r"\.(c|cpp|s)$", ".o", src))
+    return os.path.join(OUT, "obj", re.sub(r"\.(c|cpp|s|S)$", ".o", src))
 
 
 def file_flags(src):
@@ -254,6 +284,8 @@ def file_flags(src):
 def compile_one(args):
     state, comp, src = args
     path = os.path.join(SRC, src)
+    if src.startswith("libpthread/"):
+        path = os.path.join(PTHREAD_SRC, src[len("libpthread/"):])
     if not os.path.exists(path):
         path = os.path.join(OUT, "gen", src)
     if not os.path.exists(path):
@@ -263,8 +295,11 @@ def compile_one(args):
     cxx = src.endswith(".cpp")
     if src.endswith(".s"):
         return src, 0, "skip (asm)"
-    cmd = [CLANGXX if cxx else CLANG] + cflags(state, comp, cxx) + file_flags(src) + ["-c", path, "-o", obj]
-    p = subprocess.run(cmd, cwd=os.path.join(OUT, comp), capture_output=True, text=True)
+    fl = cflags(state, comp, cxx) + file_flags(src)
+    if src.endswith(".S"):
+        fl = [f for f in fl if not f.startswith(("-W", "-f", "-std"))]
+    cmd = [CLANGXX if cxx else CLANG] + fl + ["-c", path, "-o", obj]
+    p = subprocess.run(cmd, cwd=os.path.join(OUT, "bsd" if comp == "pthread" else comp), capture_output=True, text=True)
     return src, p.returncode, p.stderr
 
 
@@ -293,6 +328,63 @@ def step_compile(only=None):
     print("compile: %d ok, %d failed (logs/compile.log)" % (ok, bad))
 
 
+# The host contract (unkernel js/core/kernel.ts): env.memory (memory64)
+# imported, _start / ret_from_fork / wasm_host_irqs / __heap_base exported.
+# Functions the kernel never defines become imports the host stubs.
+EXPORTS = ["_start", "ret_from_fork", "wasm_host_irqs", "__heap_base", "_end", "version"]
+
+
+def step_link():
+    state = load_state()
+    objs = []
+    for comp, srcs in state["comps"].items():
+        for s in srcs:
+            if s.endswith(".s"):
+                continue
+            o = obj_path(s)
+            if os.path.exists(o) and o not in objs:
+                objs.append(o)
+    out = os.path.join(OUT, "xnu.wasm")
+    rsp = os.path.join(OUT, "link.rsp")
+    with open(rsp, "w") as f:
+        f.write("\n".join(objs) + "\n")
+    cmd = [WASMLD, "-m", "wasm64", "--import-memory", "--allow-undefined",
+           "--no-entry", "--stack-first", "-z", "stack-size=65536",
+           "--error-limit=0"]
+    for e in EXPORTS:
+        cmd += ["--export-if-defined=" + e]
+    cmd += ["@" + rsp]
+    if os.path.exists(KWEMU):
+        cmd.append(KWEMU)
+    cmd += ["-o", out]
+    p = subprocess.run(cmd, capture_output=True, text=True)
+    logd = os.path.join(OUT, "logs")
+    os.makedirs(logd, exist_ok=True)
+    with open(os.path.join(logd, "link.log"), "w") as f:
+        f.write(p.stdout + p.stderr)
+    if p.returncode == 0:
+        # A call through a function pointer of another type traps on wasm
+        # (call_indirect checks the signature); XNU does that a lot
+        # (continuations, sysent, cdevsw, vnop tables).  Binaryen's
+        # fpcast-emu makes every indirect call use one uniform signature.
+        wopt = os.environ.get("WASM_OPT") or shutil.which("wasm-opt")
+        if not wopt:
+            print("link: wasm-opt (binaryen) not found: needed for --fpcast-emu")
+            return 1
+        q = subprocess.run([wopt, "-g", "--enable-bulk-memory", "--enable-sign-ext",
+                            "--enable-mutable-globals", "--enable-nontrapping-float-to-int",
+                            "--enable-memory64", "--fpcast-emu",
+                            "--pass-arg=max-func-params@20", out, "-o", out],
+                           capture_output=True, text=True)
+        with open(os.path.join(logd, "link.log"), "a") as f:
+            f.write(q.stdout + q.stderr)
+        if q.returncode:
+            print("link: wasm-opt --fpcast-emu failed, logs/link.log")
+            return q.returncode
+    print("link: %s (%d objects) rc=%d, logs/link.log" % (out, len(objs), p.returncode))
+    return p.returncode
+
+
 def main():
     steps = sys.argv[1:] or ["config", "gen", "compile"]
     only = None
@@ -307,6 +399,8 @@ def main():
             kgen.run(SRC, OUT, load_state(), CLANG, MIGCOM, cflags)
         elif s == "compile":
             step_compile(only)
+        elif s == "link":
+            sys.exit(step_link())
         else:
             sys.exit("unknown step " + s)
 

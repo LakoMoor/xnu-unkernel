@@ -4,7 +4,7 @@
 Everything lands in $KOUT/gen/<component>/..., which kbuild puts on the
 include path ahead of the source tree.
 """
-import os, re, subprocess, shutil, sys, tempfile
+import os, re, subprocess, shutil, sys, tempfile, time
 
 
 def make_var(makefile, name):
@@ -156,6 +156,15 @@ def gen_misc(src, out):
         tpl = tpl.replace(k, v)
     os.makedirs(os.path.join(g, "libkern", "libkern"), exist_ok=True)
     open(os.path.join(g, "libkern", "libkern", "version.h"), "w").write(tpl)
+    # version.c (uname -v), as newvers.pl fills config/version.c.template
+    vc = open(os.path.join(src, "config", "version.c.template")).read()
+    rep["###KERNEL_BUILD_DATE###"] = os.environ.get(
+        "XNU_BUILD_DATE", time.strftime("%a %b %d %H:%M:%S UTC %Y", time.gmtime(
+            int(os.environ.get("SOURCE_DATE_EPOCH", time.time())))))
+    rep["###KERNEL_BUILD_OBJROOT###"] = "xnu-12377.121.6~1/RELEASE_WASM"
+    for k, v in rep.items():
+        vc = vc.replace(k, v)
+    open(os.path.join(g, "libkern", "version.c"), "w").write(vc)
     # bsd/sys/_posix_availability.h, _symbol_aliasing.h
     sysd = os.path.join(g, "bsd", "sys")
     os.makedirs(sysd, exist_ok=True)

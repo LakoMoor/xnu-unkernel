@@ -1,0 +1,108 @@
+From 39b567c994c63572e3aed0903fec8f750cde09af Mon Sep 17 00:00:00 2001
+From: xnu-unkernel <xnu-unkernel@localhost>
+Date: Wed, 2 Dec 2026 10:25:30 +0300
+Subject: [PATCH] kern: build into the wasm kernel (arm64 paths, two-argument
+ port_name_to_thread)
+
+---
+ kern/kern_internal.h |  2 +-
+ kern/kern_support.c  | 16 ++++++++--------
+ kern/kern_synch.c    |  2 +-
+ 3 files changed, 10 insertions(+), 10 deletions(-)
+
+diff --git a/kern/kern_internal.h b/kern/kern_internal.h
+index 156ad74..04e3dcb 100644
+--- a/kern/kern_internal.h
++++ b/kern/kern_internal.h
+@@ -155,7 +155,7 @@ typedef struct ksyn_waitq_element * ksyn_waitq_element_t;
+ #define MAX_PTHREAD_SIZE 64*1024
+ 
+ /* exported from the kernel but not present in any headers. */
+-extern thread_t port_name_to_thread(mach_port_name_t port_name);
++extern thread_t port_name_to_thread(mach_port_name_t port_name, uint32_t options);
+ 
+ /* function declarations for pthread_kext.c */
+ void pthread_init(void);
+diff --git a/kern/kern_support.c b/kern/kern_support.c
+index bdb04ab..a435549 100644
+--- a/kern/kern_support.c
++++ b/kern/kern_support.c
+@@ -123,7 +123,7 @@ lck_attr_t   *pthread_lck_attr;
+ // WORKQ use the largest alignment any platform needs
+ #define C_WORKQ_STK_ALIGN       16
+ 
+-#if defined(__arm64__)
++#if (defined(__arm64__) || defined(__wasm__))
+ /* Pull the pthread_t into the same page as the top of the stack so we dirty one less page.
+  * <rdar://problem/19941744> The _pthread struct at the top of the stack shouldn't be page-aligned
+  */
+@@ -193,7 +193,7 @@ stack_addr_hint(proc_t p, vm_map_t vmap)
+ 	} else {
+ 		stackaddr = SHARED_REGION_BASE_I386 + SHARED_REGION_SIZE_I386 + aslr_offset;
+ 	}
+-#elif defined(__arm__) || defined(__arm64__)
++#elif defined(__arm__) || (defined(__arm64__) || defined(__wasm__))
+ 	user_addr_t main_thread_stack_top = 0;
+ 	if (pthread_kern->proc_get_user_stack) {
+ 		main_thread_stack_top = pthread_kern->proc_get_user_stack(p);
+@@ -344,7 +344,7 @@ _bsdthread_create(struct proc *p,
+ 
+ 		(void)pthread_kern->thread_set_wq_state32(th, (thread_state_t)&state);
+ 	}
+-#elif defined(__arm__) || defined(__arm64__)
++#elif defined(__arm__) || (defined(__arm64__) || defined(__wasm__))
+ 	if (proc_is64bit_data(p)) {
+ #ifdef __arm64__
+ 		arm_thread_state64_t state = {
+@@ -362,7 +362,7 @@ _bsdthread_create(struct proc *p,
+ 		(void)pthread_kern->thread_set_wq_state64(th, (thread_state_t)&state);
+ #else
+ 		panic("Shouldn't have a 64-bit thread on a 32-bit kernel...");
+-#endif // defined(__arm64__)
++#endif // (defined(__arm64__) || defined(__wasm__))
+ 	} else {
+ 		arm_thread_state_t state = {
+ 			.pc   = (uint32_t)pthread_kern->proc_get_threadstart(p),
+@@ -837,7 +837,7 @@ workq_set_register_state(proc_t p, thread_t th,
+ 			panic(__func__ ": thread_set_wq_state failed: %d", error);
+ 		}
+ 	}
+-#elif defined(__arm__) || defined(__arm64__)
++#elif defined(__arm__) || (defined(__arm64__) || defined(__wasm__))
+ 	if (!proc_is64bit_data(p)) {
+ 		arm_thread_state_t state = {
+ 			.pc = (int)wqstart_fnptr,
+@@ -857,7 +857,7 @@ workq_set_register_state(proc_t p, thread_t th,
+ 			panic(__func__ ": thread_set_wq_state failed: %d", error);
+ 		}
+ 	} else {
+-#if defined(__arm64__)
++#if (defined(__arm64__) || defined(__wasm__))
+ 		arm_thread_state64_t state = {
+ 			.pc = (uint64_t)wqstart_fnptr,
+ 			.x[0] = (uint64_t)addrs->self,
+@@ -874,9 +874,9 @@ workq_set_register_state(proc_t p, thread_t th,
+ 		if (error != KERN_SUCCESS) {
+ 			panic(__func__ ": thread_set_wq_state failed: %d", error);
+ 		}
+-#else /* defined(__arm64__) */
++#else /* (defined(__arm64__) || defined(__wasm__)) */
+ 		panic("Shouldn't have a 64-bit thread on a 32-bit kernel...");
+-#endif /* defined(__arm64__) */
++#endif /* (defined(__arm64__) || defined(__wasm__)) */
+ 	}
+ #else
+ #error setup_wqthread  not defined for this architecture
+diff --git a/kern/kern_synch.c b/kern/kern_synch.c
+index 1b58647..3b11b1c 100644
+--- a/kern/kern_synch.c
++++ b/kern/kern_synch.c
+@@ -1069,7 +1069,7 @@ __psynch_cvsignal(user_addr_t cv, uint32_t cgen, uint32_t cugen,
+ 	}
+ 	
+ 	if (threadport != 0) {
+-		th = port_name_to_thread((mach_port_name_t)threadport);
++		th = port_name_to_thread((mach_port_name_t)threadport, 0);
+ 		if (th == THREAD_NULL) {
+ 			return ESRCH;
+ 		}

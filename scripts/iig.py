@@ -354,9 +354,23 @@ def gen(defn, header, impl, clang, cargs, kdefs, framework, guard_expr=None):
         if (c.name, "_Dispatch") not in kdefs:
             impl_out.append("kern_return_t\n%s::_Dispatch(%s * self, const IORPC rpc)\n{\n"
                             "\t(void)self; (void)rpc;\n\treturn kIOReturnUnsupported;\n}\n" % (c.name, c.name))
-        if not kd and (c.name + "::MetaClass", "Dispatch") not in kdefs:
+        if (c.name + "::MetaClass", "Dispatch") not in kdefs:
+            # class (static) methods would be dispatched here; there are none
             impl_out.append("kern_return_t\n%s::MetaClass::Dispatch(const IORPC rpc)\n{\n"
-                            "\t(void)rpc;\n\treturn kIOReturnUnsupported;\n}\n" % c.name)
+                            "\treturn OSMetaClassBase::Dispatch(rpc);\n}\n" % c.name)
+        # LOCALONLY helpers the header declares for the kernel but only a
+        # driver implements: virtual ones need a body for the vtable
+        if kd:
+            for m in c.methods:
+                if is_rpc(m) or m.override or m.name in LOCAL_ONLY_NAMES or m.static:
+                    continue
+                if not m.virtual or (c.name, m.name) in kdefs:
+                    continue
+                unused = "".join("\t(void)%s;\n" % p["name"] for p in m.params if p["name"])
+                ret = "" if m.ret == "void" else ("\treturn kIOReturnUnsupported;\n"
+                                                  if m.ret in ("kern_return_t", "IOReturn") else "\treturn {};\n")
+                impl_out.append("%s\n%s::%s(%s)%s\n{\n%s%s}\n" % (
+                    m.ret, c.name, m.name, m.param_decl(False), cv(m), unused, ret))
         for m in rpc:
             irp = invokereply(c, m)
             has_impl = (c.name, m.name + "_Impl") in kdefs and not irp
