@@ -19,7 +19,7 @@ HOST = "aarch64-apple-darwin"
 ARCHIVES = {
     "ncurses": ("https://invisible-mirror.net/archives/ncurses/ncurses-6.5.tar.gz",
                 "136d91bc269a9a5785e5f9e980bc76ab57428f604ce3e5a5a90cebc767971cc6"),
-    "zsh": ("https://downloads.sourceforge.net/project/zsh/zsh/5.9/zsh-5.9.tar.xz",
+    "zsh": ("https://www.zsh.org/pub/old/zsh-5.9.tar.xz",
             "9b8d1ecedd5b5e81fbf1918e876752a7dd948e05c1a0dba10ab863842d45acd5"),
     "bash": ("https://ftp.gnu.org/gnu/bash/bash-5.2.37.tar.gz",
              "9599b22ecd1d5787ad7d3b7bf0c59f312b3396d1e281175dd1f8a4014da621ff"),
@@ -57,7 +57,8 @@ def unpack(name, destination):
     if not matches(archive):
         with tempfile.TemporaryDirectory(dir=CACHE) as tmp:
             download = Path(tmp) / archive.name
-            subprocess.run(["curl", "-fL", "--retry", "3", "-o", download, url], check=True)
+            subprocess.run(["curl", "-fL", "--connect-timeout", "15", "--max-time", "90",
+                            "--retry", "2", "-o", download, url], check=True)
             if not matches(download):
                 raise SystemExit(f"Unexpected SHA-256 for {url}")
             download.replace(archive)

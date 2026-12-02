@@ -33,14 +33,17 @@ jobs:
           echo "$RUNNER_TEMP/binaryen-version_133/bin" >> "$GITHUB_PATH"
           echo "/usr/lib/llvm-23/bin" >> "$GITHUB_PATH"
           echo "LLVM=/usr/lib/llvm-23/bin" >> "$GITHUB_ENV"
-      - name: Build kernel and guest from source
+      - name: Fetch kernel sources and build MIG
         run: |
-          export SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)
+          echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
           sh scripts/fetch.sh
           sh scripts/build-mig.sh
+      - name: Build the wasm64 kernel
+        run: |
           (cd unkernel && zig build -Dkwemu-jit=true)
           python3 scripts/kbuild.py
-          python3 scripts/build-userland.py
+      - name: Build the guest root filesystem
+        run: python3 scripts/build-userland.py
       - name: Boot XNU and run neofetch
         run: python3 scripts/smoke-node.py
       - name: Stage browser console
