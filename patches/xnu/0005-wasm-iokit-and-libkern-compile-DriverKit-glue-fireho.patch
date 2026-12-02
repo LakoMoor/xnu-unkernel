@@ -1,0 +1,407 @@
+From a13d24f85d6acff7ef08864d9e6df550bb3d00a2 Mon Sep 17 00:00:00 2001
+From: LakoMoor <lakomoor@gmail.com>
+Date: Wed, 2 Dec 2026 03:14:15 +0300
+Subject: [PATCH 5/6] wasm: iokit and libkern compile (DriverKit glue,
+ firehose, CoreEntitlements stand-ins)
+
+---
+ iokit/Kernel/IODeviceTreeSupport.cpp        |   2 +-
+ iokit/Kernel/IOMemoryDescriptor.cpp         |   7 +
+ iokit/Kernel/IOReporter.cpp                 |   4 +-
+ libkern/gen/OSDebug.cpp                     |   6 +
+ libkern/libkern/c++/OSMetaClass.h           |  27 ++++
+ osfmk/wasm/sdk/CoreEntitlements/V2/API.h    |  44 ++++++
+ osfmk/wasm/sdk/CoreEntitlements/V2/Kernel.h |  25 +++
+ osfmk/wasm/sdk/os/firehose_buffer_private.h | 163 ++++++++++++++++++++
+ osfmk/wasm/wasm_platform.h                  |  16 ++
+ 9 files changed, 291 insertions(+), 3 deletions(-)
+ create mode 100644 osfmk/wasm/sdk/CoreEntitlements/V2/API.h
+ create mode 100644 osfmk/wasm/sdk/CoreEntitlements/V2/Kernel.h
+ create mode 100644 osfmk/wasm/sdk/os/firehose_buffer_private.h
+
+diff --git a/iokit/Kernel/IODeviceTreeSupport.cpp b/iokit/Kernel/IODeviceTreeSupport.cpp
+index ee5edb3..19f6d11 100644
+--- a/iokit/Kernel/IODeviceTreeSupport.cpp
++++ b/iokit/Kernel/IODeviceTreeSupport.cpp
+@@ -1134,7 +1134,7 @@ IODTSetResolving( IORegistryEntry *        regEntry,
+ 	return;
+ }
+ 
+-#if  defined(__arm64__)
++#if  defined(__arm64__) || defined(__wasm__)
+ static SInt64
+ DefaultCompare( UInt32 cellCount, UInt32 left[], UInt32 right[] )
+ {
+diff --git a/iokit/Kernel/IOMemoryDescriptor.cpp b/iokit/Kernel/IOMemoryDescriptor.cpp
+index 779de89..be3edf7 100644
+--- a/iokit/Kernel/IOMemoryDescriptor.cpp
++++ b/iokit/Kernel/IOMemoryDescriptor.cpp
+@@ -4383,6 +4383,13 @@ extern vm_offset_t              static_memory_end;
+ 
+ #define io_kernel_static_end    static_memory_end
+ 
++#elif defined(__wasm__)
++
++/* The kernel image is linear memory below the heap. */
++extern vm_offset_t              static_memory_end;
++#define io_kernel_static_start  ((vm_offset_t)0)
++#define io_kernel_static_end    static_memory_end
++
+ #else
+ #error io_kernel_static_end is undefined for this architecture
+ #endif
+diff --git a/iokit/Kernel/IOReporter.cpp b/iokit/Kernel/IOReporter.cpp
+index 7a964ac..7fc81b6 100644
+--- a/iokit/Kernel/IOReporter.cpp
++++ b/iokit/Kernel/IOReporter.cpp
+@@ -190,8 +190,8 @@ IOReporter::init(IOService *reportingService,
+ 	if (unit == kIOReportUnitHWTicks) {
+ #if defined(__arm64__)
+ 		unit = kIOReportUnit24MHzTicks;
+-#elif defined(__i386__) || defined(__x86_64__)
+-		// Most, but not all Macs use 1GHz
++#elif defined(__i386__) || defined(__x86_64__) || defined(__wasm__)
++		// Most, but not all Macs use 1GHz (wasm: the timebase is nanoseconds)
+ 		unit = kIOReportUnit1GHzTicks;
+ #else
+ #error kIOReportUnitHWTicks not defined
+diff --git a/libkern/gen/OSDebug.cpp b/libkern/gen/OSDebug.cpp
+index b90a601..dd284b3 100644
+--- a/libkern/gen/OSDebug.cpp
++++ b/libkern/gen/OSDebug.cpp
+@@ -254,8 +254,14 @@ pad:
+ #endif
+ 	} while (++i < maxAddrs);
+ 	frame = i;
++#elif defined(__wasm__)
++	/* wasm keeps return addresses off linear memory: no frames to walk */
++	(void)bt;
++	(void)maxAddrs;
++	frame = 0;
+ #else
+ #error arch
++
+ #endif
+ 	return frame;
+ }
+diff --git a/libkern/libkern/c++/OSMetaClass.h b/libkern/libkern/c++/OSMetaClass.h
+index b3704c4..08e0258 100644
+--- a/libkern/libkern/c++/OSMetaClass.h
++++ b/libkern/libkern/c++/OSMetaClass.h
+@@ -502,11 +502,38 @@ public:
+ 		}
+ 	}
+ 
++#elif defined(__wasm__)
++
++// WebAssembly uses the ARM variant of the Itanium member-pointer ABI:
++// the "virtual" flag is the low bit of the adjustment, and a virtual
++// member pointer holds the vtable offset of the slot.
++
++	static inline _ptf_t
++	_ptmf2ptf(const OSMetaClassBase *self, void (OSMetaClassBase::*func)(void))
++	{
++		union {
++			void (OSMetaClassBase::*fIn)(void);
++			struct {
++				uintptr_t ptr;
++				ptrdiff_t adj;
++			} m;
++		} map;
++
++		map.fIn = func;
++		if (map.m.adj & 1) {
++			const char *obj = (const char *)self + (map.m.adj >> 1);
++			uintptr_t vtable = *(const uintptr_t *)obj;
++			return *(const _ptf_t *)(vtable + map.m.ptr);
++		}
++		return (_ptf_t)map.m.ptr;
++	}
++
+ #else
+ #error Unknown architecture.
+ #endif /* __arm__ */
+ 
+ 
++
+ /*!
+  * @define OSMemberFunctionCast
+  * @hidecontents
+diff --git a/osfmk/wasm/sdk/CoreEntitlements/V2/API.h b/osfmk/wasm/sdk/CoreEntitlements/V2/API.h
+new file mode 100644
+index 0000000..a785957
+--- /dev/null
++++ b/osfmk/wasm/sdk/CoreEntitlements/V2/API.h
+@@ -0,0 +1,44 @@
++/*
++ * Copyright (c) 2026 xnu-unkernel contributors
++ * SPDX-License-Identifier: APSL-2.0
++ *
++ * Stand-in for the SDK's CoreEntitlements V2 interface (not open source).
++ * The wasm kernel registers no AMFI and so no CoreEntitlements
++ * implementation: these are the types XNU's headers name, built on the
++ * open-source V1 headers in EXTERNAL_HEADERS.
++ */
++#ifndef _WASM_SDK_COREENTITLEMENTS_V2_API_H_
++#define _WASM_SDK_COREENTITLEMENTS_V2_API_H_
++
++#include <stdint.h>
++#include <stddef.h>
++#include <stdbool.h>
++
++#ifndef CORE_ENTITLEMENTS_I_KNOW_WHAT_IM_DOING
++#define CORE_ENTITLEMENTS_I_KNOW_WHAT_IM_DOING
++#endif
++#include <CoreEntitlements/CoreEntitlements.h>
++
++typedef enum {
++	kCEReturnSuccess = 0,
++	kCEReturnError,
++	kCEReturnInvalidArgument,
++	kCEReturnNotFound,
++	kCEReturnTypeMismatch,
++} CEReturn_t;
++
++typedef struct CEContext *CEContext_t;
++
++typedef struct {
++	const uint8_t *data;
++	size_t length;
++} CEBuffer_t;
++
++typedef struct {
++	uint32_t type;
++	CEBuffer_t buffer;
++	int64_t integer;
++	bool boolean;
++} CEElement_t;
++
++#endif /* _WASM_SDK_COREENTITLEMENTS_V2_API_H_ */
+diff --git a/osfmk/wasm/sdk/CoreEntitlements/V2/Kernel.h b/osfmk/wasm/sdk/CoreEntitlements/V2/Kernel.h
+new file mode 100644
+index 0000000..82f7fcf
+--- /dev/null
++++ b/osfmk/wasm/sdk/CoreEntitlements/V2/Kernel.h
+@@ -0,0 +1,25 @@
++/*
++ * Copyright (c) 2026 xnu-unkernel contributors
++ * SPDX-License-Identifier: APSL-2.0
++ *
++ * Stand-in for the SDK's CoreEntitlements V2 kernel interface: the table
++ * of functions AMFI registers.  The wasm kernel never registers one.
++ */
++#ifndef _WASM_SDK_COREENTITLEMENTS_V2_KERNEL_H_
++#define _WASM_SDK_COREENTITLEMENTS_V2_KERNEL_H_
++
++#include <CoreEntitlements/V2/API.h>
++
++typedef struct CEKernelAPI {
++	uint32_t version;
++	CEReturn_t (*contextValueForKey)(CEContext_t ctx, const char *key, CEElement_t *value);
++	CEReturn_t (*elementMatchBool)(const CEElement_t *element, bool value);
++	CEReturn_t (*elementGetCEBuffer)(const CEElement_t *element, CEBuffer_t *buffer);
++	CEReturn_t (*contextInitWithTypeLegacy)(void *env, CEContext_t *ctx, const void *legacy);
++	CEReturn_t (*contextGetLegacyContext)(CEContext_t ctx, CEQueryContext_t *legacy);
++	CEReturn_t (*contextCheckAcceleration)(CEContext_t ctx);
++	CEReturn_t (*contextEvaluateAcceleration)(CEContext_t ctx, size_t *length);
++	CEReturn_t (*contextAccelerate)(CEContext_t ctx);
++} CEKernelAPI_t;
++
++#endif /* _WASM_SDK_COREENTITLEMENTS_V2_KERNEL_H_ */
+diff --git a/osfmk/wasm/sdk/os/firehose_buffer_private.h b/osfmk/wasm/sdk/os/firehose_buffer_private.h
+new file mode 100644
+index 0000000..7ee0541
+--- /dev/null
++++ b/osfmk/wasm/sdk/os/firehose_buffer_private.h
+@@ -0,0 +1,163 @@
++/*
++ * Copyright (c) 2015 Apple Inc. All rights reserved.
++ *
++ * @APPLE_APACHE_LICENSE_HEADER_START@
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ *
++ * @APPLE_APACHE_LICENSE_HEADER_END@
++ */
++
++#ifndef __FIREHOSE_BUFFER_PRIVATE__
++#define __FIREHOSE_BUFFER_PRIVATE__
++
++#if OS_FIREHOSE_SPI
++#ifdef KERNEL
++#include <stdint.h>
++#else
++#include <os/base.h>
++#include <os/availability.h>
++#include <os/base_private.h>
++#include <dispatch/dispatch.h>
++#endif
++
++#define OS_FIREHOSE_SPI_VERSION 20180226
++
++/*!
++ * @group Firehose SPI
++ * SPI intended for logd only
++ * Layout of structs is subject to change without notice
++ */
++
++#define FIREHOSE_BUFFER_LIBTRACE_HEADER_SIZE	2048ul
++#define FIREHOSE_BUFFER_KERNEL_MIN_CHUNK_COUNT	16
++#define FIREHOSE_BUFFER_KERNEL_MAX_CHUNK_COUNT	64
++
++typedef struct firehose_buffer_range_s {
++	uint16_t fbr_offset; // offset from the start of the buffer
++	uint16_t fbr_length;
++} *firehose_buffer_range_t;
++
++#ifdef KERNEL
++
++typedef struct firehose_chunk_s *firehose_chunk_t;
++
++// implemented by the kernel
++extern void __firehose_buffer_push_to_logd(firehose_buffer_t fb, bool for_io);
++extern void __firehose_critical_region_enter(void);
++extern void __firehose_critical_region_leave(void);
++extern void __firehose_allocate(vm_offset_t *addr, vm_size_t size);
++extern uint8_t __firehose_buffer_kernel_chunk_count;
++extern uint8_t __firehose_num_kernel_io_pages;
++
++#define FIREHOSE_BUFFER_KERNEL_DEFAULT_CHUNK_COUNT FIREHOSE_BUFFER_KERNEL_MIN_CHUNK_COUNT
++#define FIREHOSE_BUFFER_KERNEL_DEFAULT_IO_PAGES    8
++
++#define FIREHOSE_BUFFER_KERNEL_CHUNK_COUNT __firehose_buffer_kernel_chunk_count
++#define FIREHOSE_BUFFER_CHUNK_PREALLOCATED_COUNT (__firehose_buffer_kernel_chunk_count - 1) // the first chunk is the header
++
++// exported for the kernel
++firehose_tracepoint_t
++__firehose_buffer_tracepoint_reserve(uint64_t stamp, firehose_stream_t stream,
++		uint16_t pubsize, uint16_t privsize, uint8_t **privptr);
++
++void
++__firehose_buffer_tracepoint_flush(firehose_tracepoint_t vat,
++		firehose_tracepoint_id_u vatid);
++
++firehose_buffer_t
++__firehose_buffer_create(size_t *size);
++
++bool
++__firehose_merge_updates(firehose_push_reply_t update);
++
++int
++__firehose_kernel_configuration_valid(uint8_t chunk_count, uint8_t io_pages);
++
++#else
++
++#define __firehose_critical_region_enter()
++#define __firehose_critical_region_leave()
++
++OS_EXPORT
++const uint32_t _firehose_spi_version;
++
++OS_ALWAYS_INLINE
++static inline const uint8_t *
++_firehose_tracepoint_reader_init(firehose_chunk_t fc, const uint8_t **endptr)
++{
++	const uint8_t *start = fc->fc_data;
++	const uint8_t *end;
++
++	if (fc->fc_pos.fcp_next_entry_offs <= FIREHOSE_CHUNK_SIZE) {
++		end = fc->fc_start + fc->fc_pos.fcp_next_entry_offs;
++	} else {
++		end = start;
++	}
++	*endptr = end;
++	return start;
++}
++
++OS_ALWAYS_INLINE
++static inline firehose_tracepoint_t
++_firehose_tracepoint_reader_next(const uint8_t **ptr, const uint8_t *end)
++{
++	const uint16_t ft_size = offsetof(struct firehose_tracepoint_s, ft_data);
++	struct ft_unaligned_s {
++		struct firehose_tracepoint_s ft;
++	} __attribute__((packed, aligned(1))) *uft;
++
++	do {
++		uft = (struct ft_unaligned_s *)*ptr;
++		if (uft->ft.ft_data >= end) {
++			// reached the end
++			return NULL;
++		}
++		if (!uft->ft.ft_length) {
++			// tracepoint write didn't even start
++			return NULL;
++		}
++		if (uft->ft.ft_length > end - uft->ft.ft_data) {
++			// invalid length
++			return NULL;
++		}
++		*ptr += roundup(ft_size + uft->ft.ft_length, 8);
++		// test whether write of the tracepoint was finished
++	} while (os_unlikely(uft->ft.ft_id.ftid_value == 0));
++
++	return (firehose_tracepoint_t)uft;
++}
++
++#define firehose_tracepoint_foreach(ft, fbc) \
++		for (const uint8_t *end, *p = _firehose_tracepoint_reader_init(fbc, &end); \
++				((ft) = _firehose_tracepoint_reader_next(&p, end)); )
++
++OS_ALWAYS_INLINE
++static inline bool
++firehose_buffer_range_validate(firehose_chunk_t fc, firehose_tracepoint_t ft,
++		firehose_buffer_range_t range)
++{
++	if (range->fbr_offset + range->fbr_length > FIREHOSE_CHUNK_SIZE) {
++		return false;
++	}
++	if (fc->fc_start + range->fbr_offset < ft->ft_data + ft->ft_length) {
++		return false;
++	}
++	return true;
++}
++
++#endif // !KERNEL
++
++#endif // OS_FIREHOSE_SPI
++
++#endif // __FIREHOSE_BUFFER_PRIVATE__
+diff --git a/osfmk/wasm/wasm_platform.h b/osfmk/wasm/wasm_platform.h
+index df46646..1ae450d 100644
+--- a/osfmk/wasm/wasm_platform.h
++++ b/osfmk/wasm/wasm_platform.h
+@@ -35,7 +35,23 @@
+  * is treated as data-only or a pointer array, and no signature is emitted.
+  */
+ #if !__has_builtin(__builtin_xnu_type_summary)
++/*
++ * Upstream clang lacks Apple's type-layout builtins.  C code gets
++ * "pointers and data" (a conservative kalloc_type heap choice); C++ can
++ * at least tell plain data from pointers for its static checks.
++ */
++#ifdef __cplusplus
++template <typename __T>
++constexpr unsigned long
++__wasm_type_summary(void)
++{
++	return (__is_pointer(__T) || __is_member_pointer(__T)) ? (1UL << 1) : (1UL << 2);
++}
++#define __builtin_xnu_type_summary(...)         (__wasm_type_summary<__VA_ARGS__>())
++#else
+ #define __builtin_xnu_type_summary(...)         ((1UL << 1) | (1UL << 2))
++#endif
++
+ #endif
+ #if !__has_builtin(__builtin_xnu_type_signature)
+ #define __builtin_xnu_type_signature(...)       ""

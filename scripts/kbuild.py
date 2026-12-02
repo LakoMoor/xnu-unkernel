@@ -129,12 +129,16 @@ def parse_files(comp, options, pseudo):
                             ok = False
                     if name.startswith("OPTIONS/") or name.startswith(comp + "/OPTIONS/"):
                         hname = name.rsplit("/", 1)[1]
-                        headers[hname] = 1 if (hname in present or hname in pseudo) else 0
+                        n = 1 if (hname in present or hname in pseudo) else 0
                         if hname in pseudo:
-                            headers[hname] = pseudo[hname][0]
+                            n = pseudo[hname][0]
+                        headers.setdefault(hname, {})[hname.upper()] = n
                         continue
-                    if needs in pseudo:
-                        headers[needs] = pseudo[needs][0] if ok else 0
+                    # SETUP/config/mkheaders.c: <needs>.h gets N<NEEDS>, the
+                    # pseudo-device count (1 if it has none), else 0
+                    if needs:
+                        n = (pseudo[needs][0] or 1) if needs in pseudo else 0
+                        headers.setdefault(needs, {})["N" + needs.upper()] = n
                 if ok and not name.startswith("OPTIONS/"):
                     sources.append(name)
     return sources, headers
@@ -151,7 +155,8 @@ def step_config():
         with open(os.path.join(d, "meta_features.h"), "w") as mf:
             for h, n in sorted(hdrs.items()):
                 with open(os.path.join(d, h + ".h"), "w") as hf:
-                    hf.write("#define %s %d\n" % (h.upper(), n))
+                    for macro, v in sorted(n.items()):
+                        hf.write("#define %s %d\n" % (macro, v))
                 mf.write("#include <%s.h>\n" % h)
         # files are relative to SRC (osfmk/...) or to the component (./x)
         fixed = []
@@ -196,7 +201,8 @@ def option_defines(state):
 
 def includes(comp):
     gen = os.path.join(OUT, "gen")
-    inc = ["-I" + os.path.join(OUT, comp), "-I" + os.path.join(gen, comp),
+    inc = ["-I" + os.path.join(OUT, comp), "-I" + os.path.join(gen, "kmig", comp),
+           "-I" + os.path.join(gen, comp),
            "-I" + os.path.join(SRC, comp)]
     for c, sub in [("osfmk", ""), ("bsd", ""), ("libkern", ""), ("iokit", ""),
                    ("pexpert", ""), ("libsa", ""), ("san", "")]:
@@ -218,7 +224,7 @@ def cflags(state, comp, cxx):
          "-ferror-limit=20", "-w", "-fblocks",
          "-DAPPLE", "-DKERNEL", "-DKERNEL_PRIVATE", "-DXNU_KERNEL_PRIVATE", "-DPRIVATE",
          "-D__MACHO__=1", "-Dvolatile=__volatile", "-DXNU_KERN_EVENT_DATA_IS_VLA",
-         "-DCURRENT_MACHINE_CONFIG_LC=wasm", "-DXNU_PLATFORM_MacOSX", "-DLP64",
+         "-DCURRENT_MACHINE_CONFIG_LC=wasm", "-DOS_FIREHOSE_SPI=1", "-DXNU_PLATFORM_MacOSX", "-DXNU_TARGET_OS_OSX", "-D__APPLE__", "-D__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__=260000", "-DLP64",
          "-DPAGE_SIZE_FIXED", "-Dwasm", "-DWASM", "-D__WASM__",
          "-include", "wasm/wasm_platform.h", "-include", "meta_features.h"]
     f += option_defines(state) + COMP_FLAGS.get(comp, []) + includes(comp)
@@ -234,17 +240,30 @@ def obj_path(src):
     return os.path.join(OUT, "obj", re.sub(r"\.(c|cpp|s)$", ".o", src))
 
 
+def file_flags(src):
+    """Per-file flags XNU's conf/Makefile.template files add."""
+    f = []
+    d, base = os.path.split(src)
+    if d in ("osfmk/vm", "bsd/vm") or src == "bsd/kern/kern_mman.c":
+        f.append("-DVM_UNSAFE_TYPES")
+    if d.startswith("osfmk/corecrypto"):
+        f.append("-I" + os.path.join(SRC, "EXTERNAL_HEADERS", "corecrypto"))
+    return f
+
+
 def compile_one(args):
     state, comp, src = args
     path = os.path.join(SRC, src)
     if not os.path.exists(path):
         path = os.path.join(OUT, "gen", src)
+    if not os.path.exists(path):
+        path = os.path.join(OUT, "gen", "kmig", src)
     obj = obj_path(src)
     os.makedirs(os.path.dirname(obj), exist_ok=True)
     cxx = src.endswith(".cpp")
     if src.endswith(".s"):
         return src, 0, "skip (asm)"
-    cmd = [CLANGXX if cxx else CLANG] + cflags(state, comp, cxx) + ["-c", path, "-o", obj]
+    cmd = [CLANGXX if cxx else CLANG] + cflags(state, comp, cxx) + file_flags(src) + ["-c", path, "-o", obj]
     p = subprocess.run(cmd, cwd=os.path.join(OUT, comp), capture_output=True, text=True)
     return src, p.returncode, p.stderr
 

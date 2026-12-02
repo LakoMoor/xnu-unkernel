@@ -1,0 +1,448 @@
+From 4ba5437474f6de391daa8fbb80bcce54f8ff93b8 Mon Sep 17 00:00:00 2001
+From: LakoMoor <lakomoor@gmail.com>
+Date: Wed, 2 Dec 2026 03:23:06 +0300
+Subject: [PATCH 6/6] wasm: the whole kernel compiles (macOS RELEASE config
+ minus hardware features)
+
+---
+ bsd/kern/kern_codesigning.c                 |  3 +
+ bsd/kern/kern_core.c                        |  3 +-
+ bsd/kern/kern_mib.c                         | 16 ++++++
+ bsd/machine/smp.h                           |  4 +-
+ bsd/net/flowhash.c                          |  2 +-
+ bsd/netinet/ip_input.c                      |  2 +-
+ bsd/netinet/ip_var.h                        |  2 +-
+ bsd/netinet6/ip6_input.c                    |  2 +-
+ bsd/netinet6/ip6_var.h                      |  2 +-
+ bsd/sys/dtrace.h                            |  4 ++
+ bsd/sys/mbuf.h                              |  2 +-
+ bsd/vm/vm_unix.c                            |  2 +-
+ iokit/IOKit/IODeviceTreeSupport.h           |  3 +-
+ libkern/c++/OSKext.cpp                      |  9 ++-
+ osfmk/kern/trap_telemetry.c                 |  5 ++
+ osfmk/mach/shared_region.h                  |  3 +-
+ osfmk/wasm/sdk/CodeSignature/Entitlements.h | 16 ++++++
+ osfmk/wasm/sdk/TrustCache/API.h             | 62 ++++++++++++++++++++-
+ osfmk/wasm/smp.h                            |  9 ++-
+ 19 files changed, 135 insertions(+), 16 deletions(-)
+ create mode 100644 osfmk/wasm/sdk/CodeSignature/Entitlements.h
+
+diff --git a/bsd/kern/kern_codesigning.c b/bsd/kern/kern_codesigning.c
+index 43a6b20..3faf072 100644
+--- a/bsd/kern/kern_codesigning.c
++++ b/bsd/kern/kern_codesigning.c
+@@ -475,7 +475,10 @@ disable_code_signing_feature(
+ 	__asm__ volatile ("dmb ish" ::: "memory");
+ #elif defined(__x86_64__)
+ 	__asm__ volatile ("mfence" ::: "memory");
++#elif defined(__wasm__)
++	__atomic_thread_fence(__ATOMIC_SEQ_CST);
+ #else
++
+ #error "Unknown platform -- fence instruction unavailable"
+ #endif
+ }
+diff --git a/bsd/kern/kern_core.c b/bsd/kern/kern_core.c
+index b422eaa..7cf8a92 100644
+--- a/bsd/kern/kern_core.c
++++ b/bsd/kern/kern_core.c
+@@ -165,8 +165,9 @@ mythread_state_flavor_t thread_flavor_array[] = {
+ 	{x86_EXCEPTION_STATE, x86_EXCEPTION_STATE_COUNT},
+ };
+ int mynum_flavors = 3;
+-#elif defined (__arm64__)
++#elif defined (__arm64__) || defined (__wasm__)
+ mythread_state_flavor_t thread_flavor_array[] = {
++
+ 	{ARM_THREAD_STATE64, ARM_THREAD_STATE64_COUNT},
+ 	/* ARM64_TODO: VFP */
+ 	{ARM_EXCEPTION_STATE64, ARM_EXCEPTION_STATE64_COUNT}
+diff --git a/bsd/kern/kern_mib.c b/bsd/kern/kern_mib.c
+index e67ea79..5379d83 100644
+--- a/bsd/kern/kern_mib.c
++++ b/bsd/kern/kern_mib.c
+@@ -461,6 +461,8 @@ sysctl_hw_generic(__unused struct sysctl_oid *oidp, void *arg1,
+ 		{
+ 			cpufamily = cpuid_get_cpufamily();
+ 		}
++#elif defined(__wasm__)
++		cpufamily = CPUFAMILY_UNKNOWN;
+ #else
+ #error unknown architecture
+ #endif
+@@ -475,6 +477,8 @@ sysctl_hw_generic(__unused struct sysctl_oid *oidp, void *arg1,
+ 		{
+ 			cpusubfamily = cpuid_get_cpusubfamily();
+ 		}
++#elif defined(__wasm__)
++		cpusubfamily = CPUSUBFAMILY_UNKNOWN;
+ #else
+ #error unknown architecture
+ #endif
+@@ -650,6 +654,10 @@ sysctl_hw_cachesize(struct sysctl_oid *oidp __unused, void *arg1 __unused,
+ 	cachesize[0] = ml_get_machine_mem();
+ 	cachesize[1] = cache_info_type(min_perflevel_cluster_type)->c_dsize; /* Using the DCache */
+ 	cachesize[2] = cache_info_type(min_perflevel_cluster_type)->c_l2size;
++#elif __wasm__
++	cachesize[0] = ml_get_machine_mem();
++	cachesize[1] = 64 * 1024;
++	cachesize[2] = 4 * 1024 * 1024;
+ #else
+ #error unknown architecture
+ #endif
+@@ -1344,6 +1352,8 @@ sysctl_mib_init(void)
+ 	cpu64bit = (_get_cpu_capabilities() & k64Bit) == k64Bit;
+ #elif defined (__arm64__)
+ 	cpu64bit = (cpu_type() & CPU_ARCH_ABI64) == CPU_ARCH_ABI64;
++#elif defined (__wasm__)
++	cpu64bit = TRUE;
+ #else
+ #error Unsupported arch
+ #endif
+@@ -1373,9 +1383,15 @@ sysctl_mib_init(void)
+ 	cacheconfig[5] = 0;
+ 	cacheconfig[6] = 0;
+ 
++	packages = 1;
++#elif defined(__wasm__)
++	cacheconfig[0] = 1;
++	cacheconfig[1] = 1;
++	cacheconfig[2] = 1;
+ 	packages = 1;
+ #else
+ #error unknown architecture
++
+ #endif /* !__i386__ && !__x86_64 && !__arm64__ */
+ }
+ 
+diff --git a/bsd/machine/smp.h b/bsd/machine/smp.h
+index 5ff0310..e435b21 100644
+--- a/bsd/machine/smp.h
++++ b/bsd/machine/smp.h
+@@ -30,8 +30,10 @@
+ 
+ #if defined (__i386__) || defined(__x86_64__)
+ #include "i386/smp.h"
+-#elif defined (__arm__) || (defined(__arm64__) || defined(__wasm__))
++#elif defined (__arm__) || defined(__arm64__)
+ #include "arm/smp.h"
++#elif defined (__wasm__)
++#include "wasm/smp.h"
+ #else
+ #error architecture not supported
+ #endif
+diff --git a/bsd/net/flowhash.c b/bsd/net/flowhash.c
+index f990da2..e8ee59e 100644
+--- a/bsd/net/flowhash.c
++++ b/bsd/net/flowhash.c
+@@ -75,7 +75,7 @@ net_flowhash_fn_t *net_flowhash = net_flowhash_mh3_x64_128;
+ net_flowhash_fn_t *net_flowhash = net_flowhash_jhash;
+ #endif /* !__LP64__ */
+ 
+-#if defined(__i386__) || defined(__x86_64__) || defined(__arm64__)
++#if defined(__i386__) || defined(__x86_64__) || defined(__arm64__) || defined(__wasm__)
+ static inline u_int32_t
+ getblock32(const u_int32_t *__bidi_indexable p, int i)
+ {
+diff --git a/bsd/netinet/ip_input.c b/bsd/netinet/ip_input.c
+index 5239c49..93957d8 100644
+--- a/bsd/netinet/ip_input.c
++++ b/bsd/netinet/ip_input.c
+@@ -404,7 +404,7 @@ static inline u_short ip_cksum(struct mbuf *, int);
+  * one.  Create some head room in the first mbuf of the new chain, in case
+  * it's needed later on.
+  */
+-#if defined(__i386__) || defined(__x86_64__) || defined(__arm64__)
++#if defined(__i386__) || defined(__x86_64__) || defined(__arm64__) || defined(__wasm__)
+ #define IP_HDR_ALIGNMENT_FIXUP(_m, _ifp, _action) do { } while (0)
+ #else /* !__i386__ && !__x86_64__ && !__arm64__ */
+ #define IP_HDR_ALIGNMENT_FIXUP(_m, _ifp, _action) do {                  \
+diff --git a/bsd/netinet/ip_var.h b/bsd/netinet/ip_var.h
+index 9fc654f..c46a739 100644
+--- a/bsd/netinet/ip_var.h
++++ b/bsd/netinet/ip_var.h
+@@ -298,7 +298,7 @@ struct ip_moptions;
+  * i386 or x86_64 or arm64), this macro checks whether the pointer to the IP header
+  * is 32-bit aligned, and assert otherwise.
+  */
+-#if defined(__i386__) || defined(__x86_64__) || defined(__arm64__)
++#if defined(__i386__) || defined(__x86_64__) || defined(__arm64__) || defined(__wasm__)
+ #define IP_HDR_STRICT_ALIGNMENT_CHECK(_ip) do { } while (0)
+ #else /* !__i386__ && !__x86_64__ && !__arm64__ */
+ #define IP_HDR_STRICT_ALIGNMENT_CHECK(_ip) do {                         \
+diff --git a/bsd/netinet6/ip6_input.c b/bsd/netinet6/ip6_input.c
+index 083ba2a..63bfb3d 100644
+--- a/bsd/netinet6/ip6_input.c
++++ b/bsd/netinet6/ip6_input.c
+@@ -305,7 +305,7 @@ static ip6_check_if_result_t ip6_input_check_interface(struct mbuf *, struct ip6
+  * mostly align to 32-bit boundaries.  Care should be taken never to use 64-bit
+  * load/store operations on the fields in IPv6 headers.
+  */
+-#if defined(__i386__) || defined(__x86_64__) || defined(__arm64__)
++#if defined(__i386__) || defined(__x86_64__) || defined(__arm64__) || defined(__wasm__)
+ #define IP6_HDR_ALIGNMENT_FIXUP(_m, _ifp, _action) do { } while (0)
+ #else /* !__i386__ && !__x86_64__ && !__arm64__ */
+ #define IP6_HDR_ALIGNMENT_FIXUP(_m, _ifp, _action) do {             \
+diff --git a/bsd/netinet6/ip6_var.h b/bsd/netinet6/ip6_var.h
+index 4e8b7d4..4daca2e 100644
+--- a/bsd/netinet6/ip6_var.h
++++ b/bsd/netinet6/ip6_var.h
+@@ -418,7 +418,7 @@ struct ip6aux {
+  * i386 or x86_64 or arm64), this macro checks whether the pointer to the IP header
+  * is 32-bit aligned, and assert otherwise.
+  */
+-#if defined(__i386__) || defined(__x86_64__) || defined(__arm64__)
++#if defined(__i386__) || defined(__x86_64__) || defined(__arm64__) || defined(__wasm__)
+ #define IP6_HDR_STRICT_ALIGNMENT_CHECK(_ip6) do { } while (0)
+ #else /* !__i386__ && !__x86_64__ && !__arm64__ */
+ #define IP6_HDR_STRICT_ALIGNMENT_CHECK(_ip6) do {                       \
+diff --git a/bsd/sys/dtrace.h b/bsd/sys/dtrace.h
+index 1428d7c..bbf6b1b 100644
+--- a/bsd/sys/dtrace.h
++++ b/bsd/sys/dtrace.h
+@@ -2540,7 +2540,11 @@ extern int (*dtrace_return_probe_ptr)(x86_saved_state_t* regs);
+ #elif defined (__arm__) || defined(__arm64__)
+ extern int (*dtrace_pid_probe_ptr)(arm_saved_state_t *regs);
+ extern int (*dtrace_return_probe_ptr)(arm_saved_state_t *regs);
++#elif defined (__wasm__)
++extern int (*dtrace_pid_probe_ptr)(void *regs);
++extern int (*dtrace_return_probe_ptr)(void *regs);
+ #else
++
+ #error architecture not supported
+ #endif
+ #endif /* __APPLE__ */
+diff --git a/bsd/sys/mbuf.h b/bsd/sys/mbuf.h
+index 1f7d1ae..95fd6aa 100644
+--- a/bsd/sys/mbuf.h
++++ b/bsd/sys/mbuf.h
+@@ -1555,7 +1555,7 @@ m_capacity(const struct mbuf *m)
+  * is 32-bit aligned (this is the expected minimum alignment for protocol
+  * headers), and assert otherwise.
+  */
+-#if defined(__i386__) || defined(__x86_64__) || defined(__arm64__)
++#if defined(__i386__) || defined(__x86_64__) || defined(__arm64__) || defined(__wasm__)
+ #define MBUF_STRICT_DATA_ALIGNMENT_CHECK_32(_m)
+ #else /* !__i386__ && !__x86_64__ && !__arm64__ */
+ #define MBUF_STRICT_DATA_ALIGNMENT_CHECK_32(_m) do {                    \
+diff --git a/bsd/vm/vm_unix.c b/bsd/vm/vm_unix.c
+index 64d187a..ce7056e 100644
+--- a/bsd/vm/vm_unix.c
++++ b/bsd/vm/vm_unix.c
+@@ -2041,7 +2041,7 @@ shared_region_map_and_slide_cleanup(
+  * a max value. The kernel will choose a random value based on that, then use it
+  * for all shared regions.
+  */
+-#if defined (__x86_64__)
++#if defined (__x86_64__) || defined (__wasm__)
+ #define SLIDE_AMOUNT_MASK ~FOURK_PAGE_MASK
+ #else
+ #define SLIDE_AMOUNT_MASK ~SIXTEENK_PAGE_MASK
+diff --git a/iokit/IOKit/IODeviceTreeSupport.h b/iokit/IOKit/IODeviceTreeSupport.h
+index e26c060..30ac690 100644
+--- a/iokit/IOKit/IODeviceTreeSupport.h
++++ b/iokit/IOKit/IODeviceTreeSupport.h
+@@ -80,8 +80,9 @@ enum {
+ LIBKERN_RETURNS_RETAINED OSCollectionIterator * IODTFindMatchingEntries( IORegistryEntry * from,
+     IOOptionBits options, const char * keys );
+ 
+-#if !defined(__arm64__)
++#if !defined(__arm64__) && !defined(__wasm__)
+ typedef SInt32 (*IODTCompareAddressCellFunc)
++
+ (UInt32 cellCount, UInt32 left[], UInt32 right[]);
+ #else
+ typedef SInt64 (*IODTCompareAddressCellFunc)
+diff --git a/libkern/c++/OSKext.cpp b/libkern/c++/OSKext.cpp
+index 186c3a9..9358500 100644
+--- a/libkern/c++/OSKext.cpp
++++ b/libkern/c++/OSKext.cpp
+@@ -174,7 +174,7 @@ static const char *getDextUniqueIDCString(OSData *dextUniqueID, unsigned int *si
+ #define VM_MAPPED_KEXTS 1
+ #define KASLR_KEXT_DEBUG 0
+ #define KASLR_IOREG_DEBUG 0
+-#elif __arm__ || __arm64__
++#elif __arm__ || __arm64__ || __wasm__
+ #define VM_MAPPED_KEXTS 0
+ #define KASLR_KEXT_DEBUG 0
+ #else
+@@ -1267,6 +1267,8 @@ OSKext::removeKextBootstrap(void)
+ 		bzero((void *)seg_klddata->vmaddr, seg_klddata->vmsize);
+ 		ml_static_mfree(seg_klddata->vmaddr, seg_klddata->vmsize);
+ 	}
++#elif __wasm__
++	/* the wasm kernel image has no separate KLD segments to free */
+ #else
+ #error arch
+ #endif
+@@ -5798,6 +5800,8 @@ out_locked:
+ 
+ #elif defined (__arm64__)
+ #define ARCHNAME "arm64"
++#elif defined (__wasm__)
++#define ARCHNAME "wasm"
+ #else
+ #error architecture not supported
+ #endif
+@@ -7902,7 +7906,8 @@ OSKext::unregisterWithDTrace(void)
+ * called only by loadExecutable()
+ *********************************************************************/
+ #if !VM_MAPPED_KEXTS
+-#if defined(__arm__) || defined(__arm64__)
++#if defined(__arm__) || defined(__arm64__) || defined(__wasm__)
++
+ static inline kern_return_t
+ OSKext_protect(
+ 	kernel_mach_header_t *kext_mh,
+diff --git a/osfmk/kern/trap_telemetry.c b/osfmk/kern/trap_telemetry.c
+index 0405902..a52aad2 100644
+--- a/osfmk/kern/trap_telemetry.c
++++ b/osfmk/kern/trap_telemetry.c
+@@ -1101,6 +1101,11 @@ trap_telemetry_report_exception(
+ 
+ 	uintptr_t faulting_address = get_saved_state_pc(state);
+ 	uintptr_t saved_fp = get_saved_state_fp(state);
++#elif __wasm__
++	/* wasm kernel traps carry no register state */
++	(void)saved_state;
++	uintptr_t faulting_address = 0;
++	uintptr_t saved_fp = 0;
+ #else
+ 	x86_saved_state64_t *state = (x86_saved_state64_t *)saved_state;
+ 
+diff --git a/osfmk/mach/shared_region.h b/osfmk/mach/shared_region.h
+index f7c55b3..86671de 100644
+--- a/osfmk/mach/shared_region.h
++++ b/osfmk/mach/shared_region.h
+@@ -122,7 +122,8 @@
+ #define SHARED_REGION_NESTING_SIZE              SHARED_REGION_NESTING_SIZE_ARM64_32
+ #define SHARED_REGION_NESTING_MIN               SHARED_REGION_NESTING_MIN_ARM64_32
+ #define SHARED_REGION_NESTING_MAX               SHARED_REGION_NESTING_MAX_ARM64_32
+-#elif defined(__arm64__) && defined(__LP64__)
++#elif (defined(__arm64__) || defined(__wasm__)) && defined(__LP64__)
++/* wasm: user space is arm64 */
+ #define SHARED_REGION_BASE                      SHARED_REGION_BASE_ARM64
+ #define SHARED_REGION_SIZE                      SHARED_REGION_SIZE_ARM64
+ #define SHARED_REGION_NESTING_BASE              SHARED_REGION_NESTING_BASE_ARM64
+diff --git a/osfmk/wasm/sdk/CodeSignature/Entitlements.h b/osfmk/wasm/sdk/CodeSignature/Entitlements.h
+new file mode 100644
+index 0000000..c359a45
+--- /dev/null
++++ b/osfmk/wasm/sdk/CodeSignature/Entitlements.h
+@@ -0,0 +1,16 @@
++/*
++ * Copyright (c) 2026 xnu-unkernel contributors
++ * SPDX-License-Identifier: APSL-2.0
++ *
++ * Stand-in for the SDK's CodeSignature/Entitlements.h: the entitlement
++ * names XNU checks (the public com.apple.developer.web-browser-engine ones).
++ */
++#ifndef _WASM_SDK_CODESIGNATURE_ENTITLEMENTS_H_
++#define _WASM_SDK_CODESIGNATURE_ENTITLEMENTS_H_
++
++#define kCSWebBrowserHostEntitlement            "com.apple.developer.web-browser-engine.host"
++#define kCSWebBrowserGPUEntitlement             "com.apple.developer.web-browser-engine.rendering"
++#define kCSWebBrowserNetworkEntitlement         "com.apple.developer.web-browser-engine.networking"
++#define kCSWebBrowserWebContentEntitlement      "com.apple.developer.web-browser-engine.webcontent"
++
++#endif /* _WASM_SDK_CODESIGNATURE_ENTITLEMENTS_H_ */
+diff --git a/osfmk/wasm/sdk/TrustCache/API.h b/osfmk/wasm/sdk/TrustCache/API.h
+index 291a8f1..8e7c831 100644
+--- a/osfmk/wasm/sdk/TrustCache/API.h
++++ b/osfmk/wasm/sdk/TrustCache/API.h
+@@ -16,10 +16,50 @@
+ #define kTCEntryHashSize 20
+ #define kUUIDSize 16
+ 
++typedef enum {
++	kTCTypeInvalid = 0,
++	kTCTypeStatic,
++	kTCTypeEngineering,
++	kTCTypeLegacy,
++	kTCTypeDTRS,
++	kTCTypeLTRS,
++	kTCTypePersonalizedDiskImage,
++	kTCTypeDeveloperDiskImage,
++	kTCTypeLTRSDevelopment,
++	kTCTypeCryptex1BootOS,
++	kTCTypeCryptex1BootApp,
++	kTCTypeCryptex1Generic,
++	kTCTypeTotal
++} TCType_t_;
+ typedef uint32_t TCType_t;
++
++typedef enum {
++	kTCQueryTypeStatic = 0,
++	kTCQueryTypeLoadable,
++	kTCQueryTypeAll,
++	kTCQueryTypeTotal
++} TCQueryType_t_;
+ typedef uint32_t TCQueryType_t;
++
++typedef enum {
++	kTCCapabilityNone = 0,
++} TCCapabilities_t_;
+ typedef uint32_t TCCapabilities_t;
+-typedef uint32_t TCReturn_t;
++
++typedef enum {
++	kTCReturnSuccess = 0,
++	kTCReturnError,
++	kTCReturnNotFound,
++	kTCReturnDuplicate,
++	kTCReturnInvalid,
++} TCReturnError_t;
++
++typedef struct {
++	uint8_t component;
++	uint8_t error;
++	uint16_t uniqueError;
++	uint32_t _reserved;
++} TCReturn_t;
+ 
+ typedef struct TrustCache {
+ 	struct TrustCache *next;
+@@ -47,4 +87,24 @@ typedef struct TrustCacheMutableRuntime {
+ 	TrustCache_t *trustCacheList;
+ } TrustCacheMutableRuntime_t;
+ 
++/* Per-type policy: the entitlement value a loader needs (none here). */
++typedef struct {
++	const char *entitlementValue;
++} TCTypeConfig_t;
++
++static const TCTypeConfig_t TCTypeConfig[kTCTypeTotal] = {};
++
++static inline void
++trustCacheInitializeRuntime(TrustCacheRuntime_t *rt, TrustCacheMutableRuntime_t *mrt,
++    bool allowSecondStaticTC, bool allowEngineeringTC, bool allowLegacyTC, const void *image4RT)
++{
++	*rt = (TrustCacheRuntime_t){
++		.image4RT = image4RT,
++		.allowSecondStaticTC = allowSecondStaticTC,
++		.allowEngineeringTC = allowEngineeringTC,
++		.allowLegacyTC = allowLegacyTC,
++	};
++	mrt->trustCacheList = NULL;
++}
++
+ #endif /* _WASM_SDK_TRUSTCACHE_API_H_ */
+diff --git a/osfmk/wasm/smp.h b/osfmk/wasm/smp.h
+index abbbb44..33f3a68 100644
+--- a/osfmk/wasm/smp.h
++++ b/osfmk/wasm/smp.h
+@@ -1,7 +1,12 @@
+-/* SPDX-License-Identifier: APSL-2.0 */
++/*
++ * Copyright (c) 2026 xnu-unkernel contributors
++ * SPDX-License-Identifier: APSL-2.0
++ */
+ #ifndef _WASM_SMP_H_
+ #define _WASM_SMP_H_
++
+ /* One CPU: the wasm kernel runs on a single host thread. */
+ #define __SMP__ 0
+ #define __AMP__ 0
+-#endif
++
++#endif  /* _WASM_SMP_H_ */

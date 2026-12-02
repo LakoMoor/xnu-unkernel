@@ -1,0 +1,1103 @@
+From 6d8e8dba85639c80edfedf7e04aebeedb4564404 Mon Sep 17 00:00:00 2001
+From: LakoMoor <lakomoor@gmail.com>
+Date: Wed, 2 Dec 2026 01:07:10 +0300
+Subject: [PATCH 4/6] wasm: osfmk compiles
+
+Symbol names in asm labels go through __XNU_SYM_PREFIX (no underscore
+in the wasm kernel), the commpage layout is arm64's (it is user ABI),
+the VM keeps arm's linear vm_pages[] and pmap-inserted commpage, and
+user_addr_t is 64-bit.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ bsd/arm/types.h                    |   2 +-
+ bsd/sys/cdefs.h                    |  44 ++--
+ iokit/Kernel/IOLocks.cpp           |   6 +-
+ osfmk/arm/cpu_capabilities.h       |   3 +-
+ osfmk/bank/bank.c                  |   4 +-
+ osfmk/corecrypto/ccaes_vng_gcm.h   |  18 +-
+ osfmk/corecrypto/ccn_internal.h    |   6 +-
+ osfmk/corecrypto/ccsha2_internal.h |   2 +-
+ osfmk/device/iokit_rpc.c           |   3 +-
+ osfmk/device/subrs.c               |   2 +
+ osfmk/kern/coalition.c             |   2 +-
+ osfmk/kern/task.c                  |   4 +-
+ osfmk/kern/thread.c                |   2 +-
+ osfmk/libsa/string.h               |  28 +-
+ osfmk/machine/cpu_capabilities.h   |   5 +-
+ osfmk/machine/string.h             |  60 ++---
+ osfmk/vm/pmap.h                    |   4 +-
+ osfmk/vm/vm_map.c                  |   3 +-
+ osfmk/vm/vm_resident.c             |   2 +-
+ osfmk/vm/vm_shared_region.c        |   2 +-
+ osfmk/wasm/cpu_capabilities.h      | 409 -----------------------------
+ osfmk/wasm/pmap.h                  |  13 +
+ osfmk/wasm/string.h                |  17 ++
+ osfmk/wasm/wasm_platform.h         |   6 +
+ 24 files changed, 145 insertions(+), 502 deletions(-)
+ delete mode 100644 osfmk/wasm/cpu_capabilities.h
+ create mode 100644 osfmk/wasm/string.h
+
+diff --git a/bsd/arm/types.h b/bsd/arm/types.h
+index 2192775..c2b257e 100644
+--- a/bsd/arm/types.h
++++ b/bsd/arm/types.h
+@@ -73,7 +73,7 @@ typedef int32_t                 register_t;
+ 
+ #if !defined(_ANSI_SOURCE) && (!defined(_POSIX_C_SOURCE) || defined(_DARWIN_C_SOURCE))
+ /* These types are used for reserving the largest possible size. */
+-#ifdef __arm64__
++#if defined(__arm64__) || defined(__wasm__)
+ typedef u_int64_t               user_addr_t;
+ typedef u_int64_t               user_size_t;
+ typedef int64_t                 user_ssize_t;
+diff --git a/bsd/sys/cdefs.h b/bsd/sys/cdefs.h
+index b4228cf..3254169 100644
+--- a/bsd/sys/cdefs.h
++++ b/bsd/sys/cdefs.h
+@@ -291,6 +291,18 @@
+ #define __restrict      restrict
+ #endif
+ 
++/*
++ * Prefix of C symbol names in assembly labels: Mach-O adds "_", the wasm
++ * kernel's object format uses the names as they are.
++ */
++#ifndef __XNU_SYM_PREFIX
++#if defined(KERNEL) && defined(__wasm__)
++#define __XNU_SYM_PREFIX ""
++#else
++#define __XNU_SYM_PREFIX "_"
++#endif
++#endif
++
+ /* Compatibility with compilers and environments that don't support the
+  * nullability feature.
+  */
+@@ -677,7 +689,7 @@
+ #define __DARWIN_ONLY_VERS_1050         0
+ #if defined(__x86_64__)
+ #define __DARWIN_SUF_DARWIN14   "_darwin14"
+-#define __DARWIN14_ALIAS(sym)   __asm("_" __STRING(sym) __DARWIN_SUF_DARWIN14)
++#define __DARWIN14_ALIAS(sym)   __asm(__XNU_SYM_PREFIX __STRING(sym) __DARWIN_SUF_DARWIN14)
+ #else
+ #define __DARWIN14_ALIAS(sym)
+ #endif
+@@ -920,22 +932,22 @@
+ /*
+  * symbol versioning macros
+  */
+-#define __DARWIN_ALIAS(sym)             __asm("_" __STRING(sym) __DARWIN_SUF_UNIX03)
+-#define __DARWIN_ALIAS_C(sym)           __asm("_" __STRING(sym) __DARWIN_SUF_NON_CANCELABLE __DARWIN_SUF_UNIX03)
+-#define __DARWIN_ALIAS_I(sym)           __asm("_" __STRING(sym) __DARWIN_SUF_64_BIT_INO_T __DARWIN_SUF_UNIX03)
+-#define __DARWIN_NOCANCEL(sym)          __asm("_" __STRING(sym) __DARWIN_SUF_NON_CANCELABLE)
+-#define __DARWIN_INODE64(sym)           __asm("_" __STRING(sym) __DARWIN_SUF_64_BIT_INO_T)
+-
+-#define __DARWIN_1050(sym)              __asm("_" __STRING(sym) __DARWIN_SUF_1050)
+-#define __DARWIN_1050ALIAS(sym)         __asm("_" __STRING(sym) __DARWIN_SUF_1050 __DARWIN_SUF_UNIX03)
+-#define __DARWIN_1050ALIAS_C(sym)       __asm("_" __STRING(sym) __DARWIN_SUF_1050 __DARWIN_SUF_NON_CANCELABLE __DARWIN_SUF_UNIX03)
+-#define __DARWIN_1050ALIAS_I(sym)       __asm("_" __STRING(sym) __DARWIN_SUF_1050 __DARWIN_SUF_64_BIT_INO_T __DARWIN_SUF_UNIX03)
+-#define __DARWIN_1050INODE64(sym)       __asm("_" __STRING(sym) __DARWIN_SUF_1050 __DARWIN_SUF_64_BIT_INO_T)
+-
+-#define __DARWIN_EXTSN(sym)             __asm("_" __STRING(sym) __DARWIN_SUF_EXTSN)
+-#define __DARWIN_EXTSN_C(sym)           __asm("_" __STRING(sym) __DARWIN_SUF_EXTSN __DARWIN_SUF_NON_CANCELABLE)
++#define __DARWIN_ALIAS(sym)             __asm(__XNU_SYM_PREFIX __STRING(sym) __DARWIN_SUF_UNIX03)
++#define __DARWIN_ALIAS_C(sym)           __asm(__XNU_SYM_PREFIX __STRING(sym) __DARWIN_SUF_NON_CANCELABLE __DARWIN_SUF_UNIX03)
++#define __DARWIN_ALIAS_I(sym)           __asm(__XNU_SYM_PREFIX __STRING(sym) __DARWIN_SUF_64_BIT_INO_T __DARWIN_SUF_UNIX03)
++#define __DARWIN_NOCANCEL(sym)          __asm(__XNU_SYM_PREFIX __STRING(sym) __DARWIN_SUF_NON_CANCELABLE)
++#define __DARWIN_INODE64(sym)           __asm(__XNU_SYM_PREFIX __STRING(sym) __DARWIN_SUF_64_BIT_INO_T)
++
++#define __DARWIN_1050(sym)              __asm(__XNU_SYM_PREFIX __STRING(sym) __DARWIN_SUF_1050)
++#define __DARWIN_1050ALIAS(sym)         __asm(__XNU_SYM_PREFIX __STRING(sym) __DARWIN_SUF_1050 __DARWIN_SUF_UNIX03)
++#define __DARWIN_1050ALIAS_C(sym)       __asm(__XNU_SYM_PREFIX __STRING(sym) __DARWIN_SUF_1050 __DARWIN_SUF_NON_CANCELABLE __DARWIN_SUF_UNIX03)
++#define __DARWIN_1050ALIAS_I(sym)       __asm(__XNU_SYM_PREFIX __STRING(sym) __DARWIN_SUF_1050 __DARWIN_SUF_64_BIT_INO_T __DARWIN_SUF_UNIX03)
++#define __DARWIN_1050INODE64(sym)       __asm(__XNU_SYM_PREFIX __STRING(sym) __DARWIN_SUF_1050 __DARWIN_SUF_64_BIT_INO_T)
++
++#define __DARWIN_EXTSN(sym)             __asm(__XNU_SYM_PREFIX __STRING(sym) __DARWIN_SUF_EXTSN)
++#define __DARWIN_EXTSN_C(sym)           __asm(__XNU_SYM_PREFIX __STRING(sym) __DARWIN_SUF_EXTSN __DARWIN_SUF_NON_CANCELABLE)
+ #if XNU_KERNEL_PRIVATE
+-#define __XNU_INTERNAL(sym)             __asm("_" __STRING(sym) "$XNU_INTERNAL") __attribute__((used))
++#define __XNU_INTERNAL(sym)             __asm(__XNU_SYM_PREFIX __STRING(sym) "$XNU_INTERNAL") __attribute__((used))
+ #endif
+ 
+ /*
+diff --git a/iokit/Kernel/IOLocks.cpp b/iokit/Kernel/IOLocks.cpp
+index decd524..b9cfaf4 100644
+--- a/iokit/Kernel/IOLocks.cpp
++++ b/iokit/Kernel/IOLocks.cpp
+@@ -120,10 +120,10 @@ IOLockWakeupAllWithInheritor(IOLock * lock, void *event)
+  * For backwards compatibility, kexts built against pre-Darwin 14 headers will bind at runtime to this function,
+  * which supports a NULL event,
+  */
+-int     IOLockSleep_legacy_x86_64( IOLock * lock, void *event, UInt32 interType) __asm("_IOLockSleep");
++int     IOLockSleep_legacy_x86_64( IOLock * lock, void *event, UInt32 interType) __asm(__XNU_SYM_PREFIX "IOLockSleep");
+ int     IOLockSleepDeadline_legacy_x86_64( IOLock * lock, void *event,
+-    AbsoluteTime deadline, UInt32 interType) __asm("_IOLockSleepDeadline");
+-void    IOLockWakeup_legacy_x86_64(IOLock * lock, void *event, bool oneThread) __asm("_IOLockWakeup");
++    AbsoluteTime deadline, UInt32 interType) __asm(__XNU_SYM_PREFIX "IOLockSleepDeadline");
++void    IOLockWakeup_legacy_x86_64(IOLock * lock, void *event, bool oneThread) __asm(__XNU_SYM_PREFIX "IOLockWakeup");
+ 
+ int
+ IOLockSleep_legacy_x86_64( IOLock * lock, void *event, UInt32 interType)
+diff --git a/osfmk/arm/cpu_capabilities.h b/osfmk/arm/cpu_capabilities.h
+index 32e20da..55cba8d 100644
+--- a/osfmk/arm/cpu_capabilities.h
++++ b/osfmk/arm/cpu_capabilities.h
+@@ -30,7 +30,8 @@
+ #ifndef _ARM_CPU_CAPABILITIES_H
+ #define _ARM_CPU_CAPABILITIES_H
+ 
+-#if defined (__arm__) || defined (__arm64__)
++#if defined (__arm__) || defined (__arm64__) || defined (__wasm__)
++
+ 
+ #ifndef __ASSEMBLER__
+ #include <stdint.h>
+diff --git a/osfmk/bank/bank.c b/osfmk/bank/bank.c
+index b00d966..a7a5bda 100644
+--- a/osfmk/bank/bank.c
++++ b/osfmk/bank/bank.c
+@@ -992,7 +992,7 @@ bank_task_alloc_init(task_t task)
+ #if CONFIG_THREAD_GROUPS
+ 	new_bank_task->bt_thread_group = thread_group_retain(task_coalition_get_thread_group(task));
+ #endif /* CONFIG_THREAD_GROUPS */
+-#if CONFIG_COALITIONS
++#if CONFIG_COALITIONS && CONFIG_TELEMETRY
+ 	coalition_t rsrc_coal = task->coalition[COALITION_TYPE_RESOURCE];
+ 	new_bank_task->bt_rsrc_coal_id = rsrc_coal != COALITION_NULL ? coalition_id(rsrc_coal) : 0;
+ #endif /* CONFIG_COALITIONS */
+@@ -1808,7 +1808,7 @@ bank_get_bank_account_thread_group(bank_account_t bank_account __unused)
+ static uint64_t
+ bank_get_bank_account_holder_resource_coalition_id(bank_account_t bank_account __unused)
+ {
+-#if CONFIG_COALITIONS
++#if CONFIG_COALITIONS && CONFIG_TELEMETRY
+ 	if (bank_account != BANK_ACCOUNT_NULL) {
+ 		bank_task_t bank_task = bank_account->ba_holder;
+ 		if (bank_task != BANK_TASK_NULL) {
+diff --git a/osfmk/corecrypto/ccaes_vng_gcm.h b/osfmk/corecrypto/ccaes_vng_gcm.h
+index 6823b06..34ffb37 100644
+--- a/osfmk/corecrypto/ccaes_vng_gcm.h
++++ b/osfmk/corecrypto/ccaes_vng_gcm.h
+@@ -66,17 +66,17 @@ int ccaes_vng_gcm_decrypt(ccgcm_ctx *key, size_t nbytes,
+ int ccaes_vng_gcm_encrypt(ccgcm_ctx *key, size_t nbytes,
+     const void *in, void *out);
+ 
+-extern void gcm_init(void *Htable, void *H) __asm__("_gcm_init");
+-extern void gcm_gmult(const void *X, const void *Htable, void *out) __asm__("_gcm_gmult");
+-extern void gcm_ghash(void *X, void *Htable, const void *in, size_t len) __asm__("_gcm_ghash");
++extern void gcm_init(void *Htable, void *H) __asm__(__XNU_SYM_PREFIX "gcm_init");
++extern void gcm_gmult(const void *X, const void *Htable, void *out) __asm__(__XNU_SYM_PREFIX "gcm_gmult");
++extern void gcm_ghash(void *X, void *Htable, const void *in, size_t len) __asm__(__XNU_SYM_PREFIX "gcm_ghash");
+ #ifdef  __x86_64__
+-extern void gcmEncrypt_SupplementalSSE3(const void*, void*, void*, unsigned int, void*, void*) __asm__("_gcmEncrypt_SupplementalSSE3");
+-extern void gcmDecrypt_SupplementalSSE3(const  void*, void*, void*, unsigned int, void*, void*) __asm__("_gcmDecrypt_SupplementalSSE3");
+-extern void gcmEncrypt_avx1(const void*, void*, void*, unsigned int, void*, void*) __asm__("_gcmEncrypt_avx1");
+-extern void gcmDecrypt_avx1(const void*, void*, void*, unsigned int, void*, void*) __asm__("_gcmDecrypt_avx1");
++extern void gcmEncrypt_SupplementalSSE3(const void*, void*, void*, unsigned int, void*, void*) __asm__(__XNU_SYM_PREFIX "gcmEncrypt_SupplementalSSE3");
++extern void gcmDecrypt_SupplementalSSE3(const  void*, void*, void*, unsigned int, void*, void*) __asm__(__XNU_SYM_PREFIX "gcmDecrypt_SupplementalSSE3");
++extern void gcmEncrypt_avx1(const void*, void*, void*, unsigned int, void*, void*) __asm__(__XNU_SYM_PREFIX "gcmEncrypt_avx1");
++extern void gcmDecrypt_avx1(const void*, void*, void*, unsigned int, void*, void*) __asm__(__XNU_SYM_PREFIX "gcmDecrypt_avx1");
+ #else
+-extern void gcmEncrypt(const void*, void*, void*, unsigned int, void*, void*) __asm__("_gcmEncrypt");
+-extern void gcmDecrypt(const void*, void*, void*, unsigned int, void*, void*) __asm__("_gcmDecrypt");
++extern void gcmEncrypt(const void*, void*, void*, unsigned int, void*, void*) __asm__(__XNU_SYM_PREFIX "gcmEncrypt");
++extern void gcmDecrypt(const void*, void*, void*, unsigned int, void*, void*) __asm__(__XNU_SYM_PREFIX "gcmDecrypt");
+ #endif
+ 
+ /* Use this to statically initialize a ccmode_gcm object for encryption. */
+diff --git a/osfmk/corecrypto/ccn_internal.h b/osfmk/corecrypto/ccn_internal.h
+index b01dfa5..e7faa54 100644
+--- a/osfmk/corecrypto/ccn_internal.h
++++ b/osfmk/corecrypto/ccn_internal.h
+@@ -179,7 +179,7 @@ size_t ccn_trailing_zeros(cc_size n, const cc_unit *s);
+  *  @param k Number of bits to shift by.
+  */
+ CC_NONNULL_ALL
+-void ccn_shift_right(cc_size n, cc_unit *cc_counted_by(n) r, const cc_unit *cc_counted_by(n) s, size_t k) __asm__("_ccn_shift_right");
++void ccn_shift_right(cc_size n, cc_unit *cc_counted_by(n) r, const cc_unit *cc_counted_by(n) s, size_t k) __asm__(__XNU_SYM_PREFIX "ccn_shift_right");
+ 
+ /*! @function ccn_shift_right_multi
+  *  @abstract Constant-time, SPA-safe, right shift.
+@@ -197,7 +197,7 @@ void ccn_shift_right_multi(cc_size n, cc_unit *cc_counted_by(n) r, const cc_unit
+  *  the _multi version doesn't return the shifted bits, but does support multiple
+  *  word shifts */
+ CC_NONNULL_ALL
+-void ccn_shift_left(cc_size n, cc_unit *cc_counted_by(n) r, const cc_unit *cc_counted_by(n) s, size_t k) __asm__("_ccn_shift_left");
++void ccn_shift_left(cc_size n, cc_unit *cc_counted_by(n) r, const cc_unit *cc_counted_by(n) s, size_t k) __asm__(__XNU_SYM_PREFIX "ccn_shift_left");
+ 
+ CC_NONNULL_ALL
+ void ccn_shift_left_multi(cc_size n, cc_unit *cc_counted_by(n) r, const cc_unit *cc_counted_by(n) s, size_t k);
+@@ -349,7 +349,7 @@ void ccn_lcm_ws(cc_ws_t ws, cc_size n, cc_unit *cc_unsafe_indexable r2n, const c
+  *  { n bit, n bit -> 2 * n bit } n = count * sizeof(cc_unit) * 8
+  *  { N bit, N bit -> 2N bit } N = ccn_bitsof(n) */
+ CC_NONNULL((2, 3, 4))
+-void ccn_mul(cc_size n, cc_unit *cc_unsafe_indexable r_2n, const cc_unit *cc_counted_by(n)s, const cc_unit *cc_counted_by(n)t) __asm__("_ccn_mul");
++void ccn_mul(cc_size n, cc_unit *cc_unsafe_indexable r_2n, const cc_unit *cc_counted_by(n)s, const cc_unit *cc_counted_by(n)t) __asm__(__XNU_SYM_PREFIX "ccn_mul");
+ 
+ /* s[0..n) * v -> r[0..n)+return value
+  *  { N bit, sizeof(cc_unit) * 8 bit -> N + sizeof(cc_unit) * 8 bit } N = n * sizeof(cc_unit) * 8 */
+diff --git a/osfmk/corecrypto/ccsha2_internal.h b/osfmk/corecrypto/ccsha2_internal.h
+index 2d23b05..dfa0a6e 100644
+--- a/osfmk/corecrypto/ccsha2_internal.h
++++ b/osfmk/corecrypto/ccsha2_internal.h
+@@ -46,7 +46,7 @@
+ 
+ #if CCSHA256_ARMV6M_ASM
+ extern const struct ccdigest_info ccsha256_v6m_di;
+-void ccsha256_v6m_compress(ccdigest_state_t c, size_t num, const void *p) __asm__("_ccsha256_v6m_compress");
++void ccsha256_v6m_compress(ccdigest_state_t c, size_t num, const void *p) __asm__(__XNU_SYM_PREFIX "ccsha256_v6m_compress");
+ #endif
+ 
+ void ccsha256_ltc_compress(ccdigest_state_t state, size_t nblocks, const void *buf);
+diff --git a/osfmk/device/iokit_rpc.c b/osfmk/device/iokit_rpc.c
+index fd3e49e..3ec504b 100644
+--- a/osfmk/device/iokit_rpc.c
++++ b/osfmk/device/iokit_rpc.c
+@@ -555,10 +555,11 @@ IOGetLastPageNumber(void)
+ 		}
+ 	}
+ 	return highest;
+-#elif __arm64__
++#elif __arm64__ || __wasm__
+ 	return 0;
+ #else
+ #error unknown arch
++
+ #endif
+ }
+ 
+diff --git a/osfmk/device/subrs.c b/osfmk/device/subrs.c
+index d858958..028f5c7 100644
+--- a/osfmk/device/subrs.c
++++ b/osfmk/device/subrs.c
+@@ -139,6 +139,8 @@
+ #include "i386/string.h"
+ #elif defined (__arm__) || defined (__arm64__)
+ #include "arm/string.h"
++#elif defined (__wasm__)
++#include "wasm/string.h"
+ #else
+ #error architecture not supported
+ #endif
+diff --git a/osfmk/kern/coalition.c b/osfmk/kern/coalition.c
+index fc540c4..527f4a0 100644
+--- a/osfmk/kern/coalition.c
++++ b/osfmk/kern/coalition.c
+@@ -392,7 +392,7 @@ struct coalition_ledger_indices {
+ };
+ 
+ static void coalition_io_rate_exceeded(ledger_warning_t warning, const void *param0)
+-asm("_SENDING_NOTIFICATION__THIS_COALITION_IS_CAUSING_TOO_MUCH_IO");
++asm(__XNU_SYM_PREFIX "SENDING_NOTIFICATION__THIS_COALITION_IS_CAUSING_TOO_MUCH_IO");
+ 
+ static SECURITY_READ_ONLY_LATE(struct coalition_ledger_indices) coalition_ledgers;
+ 
+diff --git a/osfmk/kern/task.c b/osfmk/kern/task.c
+index bac41b9..2ac1afc 100644
+--- a/osfmk/kern/task.c
++++ b/osfmk/kern/task.c
+@@ -309,9 +309,9 @@ LCK_GRP_DECLARE(g_dyldinfo_mtx_grp, "g_dyldinfo");
+ LCK_MTX_DECLARE(g_dyldinfo_mtx, &g_dyldinfo_mtx_grp);
+ 
+ static void task_io_rate_exceeded(ledger_warning_t warning, const void *param0)
+-asm("_SENDING_NOTIFICATION__THIS_PROCESS_IS_CAUSING_TOO_MUCH_IO");
++asm(__XNU_SYM_PREFIX "SENDING_NOTIFICATION__THIS_PROCESS_IS_CAUSING_TOO_MUCH_IO");
+ static void task_wakeups_rate_exceeded(ledger_warning_t warning, const void *param0)
+-asm("_SENDING_NOTIFICATION__THIS_PROCESS_IS_CAUSING_TOO_MANY_WAKEUPS");
++asm(__XNU_SYM_PREFIX "SENDING_NOTIFICATION__THIS_PROCESS_IS_CAUSING_TOO_MANY_WAKEUPS");
+ static void task_footprint_exceeded(ledger_warning_t warning, const void *param0);
+ static void task_conclave_mem_limit_exceeded(ledger_warning_t warning, const void *param0);
+ 
+diff --git a/osfmk/kern/thread.c b/osfmk/kern/thread.c
+index 25245be..76223a4 100644
+--- a/osfmk/kern/thread.c
++++ b/osfmk/kern/thread.c
+@@ -314,7 +314,7 @@ void __attribute__((noinline)) SENDING_NOTIFICATION__TASK_HAS_TOO_MANY_THREADS(t
+ #endif /* DEVELOPMENT || DEBUG */
+ 
+ static void thread_cpu_time_usage_exceeded(ledger_warning_t warning, const void *arg0)
+-asm("_SENDING_NOTIFICATION__THIS_THREAD_IS_CONSUMING_TOO_MUCH_CPU");
++asm(__XNU_SYM_PREFIX "SENDING_NOTIFICATION__THIS_THREAD_IS_CONSUMING_TOO_MUCH_CPU");
+ 
+ SECURITY_READ_ONLY_LATE(struct _thread_ledger_indices) thread_ledgers;
+ 
+diff --git a/osfmk/libsa/string.h b/osfmk/libsa/string.h
+index cdea1c8..afa1329 100644
+--- a/osfmk/libsa/string.h
++++ b/osfmk/libsa/string.h
+@@ -292,7 +292,7 @@ __xnu_struct_size_precondition(s2, n, "read overflow (second argument)")
+ 	extern int __xnu_bcmp(
+ 		const void * __sized_by(n),
+ 		const void * __sized_by(n),
+-		size_t n) __asm("_bcmp");
++		size_t n) __asm(__XNU_SYM_PREFIX "bcmp");
+ 
+ 	__xnu_struct_size_check(s1, n, read);
+ 	__xnu_struct_size_check(s2, n, read);
+@@ -318,7 +318,7 @@ __xnu_struct_size_precondition(s2, n, "read overflow (second argument)")
+ 	extern int __xnu_memcmp(
+ 		const void *__sized_by(n),
+ 		const void *__sized_by(n),
+-		size_t n) __asm("_memcmp");
++		size_t n) __asm(__XNU_SYM_PREFIX "memcmp");
+ 
+ 	__xnu_struct_size_check(s1, n, read);
+ 	__xnu_struct_size_check(s2, n, read);
+@@ -354,7 +354,7 @@ __xnu_struct_size_precondition(s, n, "write overflow")
+ {
+ 	extern void __xnu_bzero(
+ 		const void *__sized_by(n),
+-		size_t n) __asm("_bzero");
++		size_t n) __asm(__XNU_SYM_PREFIX "bzero");
+ 
+ 	__xnu_struct_size_check(s, n, write);
+ #if __has_builtin(__builtin_bzero)
+@@ -379,7 +379,7 @@ __xnu_object_size_precondition(s, n, "write overflow")
+ 	extern void __xnu_memset(
+ 		void *__sized_by(n),
+ 		int,
+-		size_t n) __asm("_memset");
++		size_t n) __asm(__XNU_SYM_PREFIX "memset");
+ 
+ 	__xnu_object_size_check(s, n, write);
+ #if __has_builtin(__builtin_memset)
+@@ -408,7 +408,7 @@ __xnu_object_size_precondition(src, n, "read overflow")
+ 	extern void *__xnu_memmove(
+ 		void *dst __sized_by(n),
+ 		const void *src __sized_by(n),
+-		size_t n) __asm("_memmove");
++		size_t n) __asm(__XNU_SYM_PREFIX "memmove");
+ 
+ 	__xnu_object_size_check(dst, n, write);
+ 	__xnu_object_size_check(src, n, read);
+@@ -432,7 +432,7 @@ __xnu_struct_size_precondition(src, n, "read overflow")
+ 	extern void *__xnu_memmove(
+ 		void *dst __sized_by(n),
+ 		const void *src __sized_by(n),
+-		size_t n) __asm("_memmove");
++		size_t n) __asm(__XNU_SYM_PREFIX "memmove");
+ 
+ 	__xnu_struct_size_check(dst, n, write);
+ 	__xnu_struct_size_check(src, n, read);
+@@ -584,7 +584,7 @@ __xnu_member_size_precondition(s1, s1len, "read overflow")
+ 	extern int __xnu_strlcmp(
+ 		const char * __counted_by(s1len) s1,
+ 		const char *__null_terminated s2,
+-		size_t s1len) __asm("_strlcmp");
++		size_t s1len) __asm(__XNU_SYM_PREFIX "strlcmp");
+ 
+ 	__xnu_member_size_check(s1, s1len, read);
+ 	return __xnu_strlcmp(s1, s2, s1len);
+@@ -610,7 +610,7 @@ __xnu_member_size_precondition(s2, s2len, "read overflow")
+ 		const char * __counted_by(s1len) s1,
+ 		size_t s1len,
+ 		const char *__counted_by(s2len) s2,
+-		size_t s2len) __asm("_strbufcmp");
++		size_t s2len) __asm(__XNU_SYM_PREFIX "strbufcmp");
+ 
+ 	__xnu_member_size_check(s1, s1len, read);
+ 	__xnu_member_size_check(s2, s2len, read);
+@@ -676,7 +676,7 @@ __xnu_member_size_precondition(s1, s1len, "read overflow")
+ 	extern int __xnu_strlcasecmp(
+ 		const char * __counted_by(s1len) s1,
+ 		const char *__null_terminated s2,
+-		size_t s1len) __asm("_strlcasecmp");
++		size_t s1len) __asm(__XNU_SYM_PREFIX "strlcasecmp");
+ 
+ 	__xnu_member_size_check(s1, s1len, read);
+ 	return __xnu_strlcasecmp(s1, s2, s1len);
+@@ -701,7 +701,7 @@ __xnu_member_size_precondition(s2, s2len, "read overflow")
+ 		const char * __counted_by(s1len) s1,
+ 		size_t s1len,
+ 		const char *__counted_by(s2len) s2,
+-		size_t s2len) __asm("_strbufcasecmp");
++		size_t s2len) __asm(__XNU_SYM_PREFIX "strbufcasecmp");
+ 
+ 	__xnu_member_size_check(s1, s1len, read);
+ 	__xnu_member_size_check(s2, s2len, read);
+@@ -757,7 +757,7 @@ __xnu_member_size_precondition(dst, n, "write overflow")
+ 	extern size_t __xnu_strlcpy(
+ 		char * __counted_by(n),
+ 		const char *__null_terminated,
+-		size_t n) __asm("_strlcpy");
++		size_t n) __asm(__XNU_SYM_PREFIX "strlcpy");
+ 
+ 	__xnu_member_size_check(dst, n, write);
+ #if __has_builtin(__builtin_strlcpy)
+@@ -824,7 +824,7 @@ __xnu_member_size_precondition(src, srcsz, "read overflow")
+ 		char *__counted_by(dstsz) dst,
+ 		size_t dstsz,
+ 		const char *__counted_by(srcsz) src,
+-		size_t srcsz) __asm("_strbufcpy");
++		size_t srcsz) __asm(__XNU_SYM_PREFIX "strbufcpy");
+ 
+ 	__xnu_member_size_check(dst, dstsz, write);
+ 	__xnu_member_size_check(src, srcsz, read);
+@@ -852,7 +852,7 @@ __xnu_member_size_precondition(dst, n, "write overflow")
+ 	extern size_t __xnu_strlcat(
+ 		char * __sized_by(n),
+ 		const char *__null_terminated,
+-		size_t n) __asm("_strlcat");
++		size_t n) __asm(__XNU_SYM_PREFIX "strlcat");
+ 
+ 	__xnu_member_size_check(dst, n, write);
+ #if __has_builtin(__builtin_strlcat)
+@@ -889,7 +889,7 @@ __xnu_member_size_precondition(src, srcsz, "read overflow")
+ 		char *__counted_by(dstsz) dst,
+ 		size_t dstsz,
+ 		const char *__counted_by(srcsz) src,
+-		size_t srcsz) __asm("_strbufcat");
++		size_t srcsz) __asm(__XNU_SYM_PREFIX "strbufcat");
+ 
+ 	__xnu_member_size_check(dst, dstsz, write);
+ 	__xnu_member_size_check(src, srcsz, read);
+diff --git a/osfmk/machine/cpu_capabilities.h b/osfmk/machine/cpu_capabilities.h
+index d6ba278..5333104 100644
+--- a/osfmk/machine/cpu_capabilities.h
++++ b/osfmk/machine/cpu_capabilities.h
+@@ -33,10 +33,9 @@
+ #ifdef KERNEL_PRIVATE
+ #if defined (__i386__) || defined (__x86_64__)
+ #include "i386/cpu_capabilities.h"
+-#elif defined (__arm__) || defined (__arm64__)
++#elif defined (__arm__) || defined (__arm64__) || defined (__wasm__)
++/* wasm: the commpage is part of the arm64 user ABI that kwemu runs */
+ #include "arm/cpu_capabilities.h"
+-#elif defined (__wasm__)
+-#include "wasm/cpu_capabilities.h"
+ #else
+ #error architecture not supported
+ #endif
+diff --git a/osfmk/machine/string.h b/osfmk/machine/string.h
+index 311b967..e60cb3d 100644
+--- a/osfmk/machine/string.h
++++ b/osfmk/machine/string.h
+@@ -39,53 +39,53 @@
+ /*
+  * Memory functions
+  */
+-extern int bcmp_impl(const void *, const void *, size_t) asm("_bcmp");
+-extern int memcmp_impl(const void *, const void *, size_t) asm("_memcmp");
++extern int bcmp_impl(const void *, const void *, size_t) asm(__XNU_SYM_PREFIX "bcmp");
++extern int memcmp_impl(const void *, const void *, size_t) asm(__XNU_SYM_PREFIX "memcmp");
+ 
+-extern unsigned long memcmp_zero_ptr_aligned_impl(const void *addr, size_t size) asm("_memcmp_zero_ptr_aligned");
++extern unsigned long memcmp_zero_ptr_aligned_impl(const void *addr, size_t size) asm(__XNU_SYM_PREFIX "memcmp_zero_ptr_aligned");
+ 
+-extern void *bzero_impl(void *, const void *, size_t) asm("_bzero");
+-extern void *memset_impl(void *, int c, size_t) asm("_memset");
++extern void *bzero_impl(void *, const void *, size_t) asm(__XNU_SYM_PREFIX "bzero");
++extern void *memset_impl(void *, int c, size_t) asm(__XNU_SYM_PREFIX "memset");
+ 
+-extern void *memcpy_impl(void *, const void *, size_t) asm("_memcpy");
+-extern void *memmove_impl(void *, const void *, size_t) asm("_memmove");
+-extern void bcopy_impl(const void *, void *, size_t) asm("_bcopy");
++extern void *memcpy_impl(void *, const void *, size_t) asm(__XNU_SYM_PREFIX "memcpy");
++extern void *memmove_impl(void *, const void *, size_t) asm(__XNU_SYM_PREFIX "memmove");
++extern void bcopy_impl(const void *, void *, size_t) asm(__XNU_SYM_PREFIX "bcopy");
+ 
+ /*
+  * String functions
+  */
+-extern size_t strlen_impl(const char *) asm("_strlen");
+-extern size_t strnlen_impl(const char *s, size_t) asm("_strnlen");
++extern size_t strlen_impl(const char *) asm(__XNU_SYM_PREFIX "strlen");
++extern size_t strnlen_impl(const char *s, size_t) asm(__XNU_SYM_PREFIX "strnlen");
+ 
+-extern int strprefix_impl(const char *, const char *) asm("_strprefix");
++extern int strprefix_impl(const char *, const char *) asm(__XNU_SYM_PREFIX "strprefix");
+ 
+-extern int strcmp_impl(const char *, const char *) asm("_strcmp");
+-extern int strncmp_impl(const char *, const char *, size_t) asm("_strncmp");
+-extern int strlcmp_impl(const char *, const char *, size_t) asm("_strlcmp");
+-extern int strbufcmp_impl(const char *, size_t, const char *, size_t) asm("_strbufcmp");
+-extern int strcasecmp_impl(const char *, const char *) asm("_strcasecmp");
+-extern int strncasecmp_impl(const char *, const char *, size_t) asm("_strncasecmp");
+-extern int strlcasecmp_impl(const char *, const char *, size_t) asm("_strlcasecmp");
+-extern int strbufcasecmp_impl(const char *, size_t, const char *, size_t) asm("_strbufcasecmp");
++extern int strcmp_impl(const char *, const char *) asm(__XNU_SYM_PREFIX "strcmp");
++extern int strncmp_impl(const char *, const char *, size_t) asm(__XNU_SYM_PREFIX "strncmp");
++extern int strlcmp_impl(const char *, const char *, size_t) asm(__XNU_SYM_PREFIX "strlcmp");
++extern int strbufcmp_impl(const char *, size_t, const char *, size_t) asm(__XNU_SYM_PREFIX "strbufcmp");
++extern int strcasecmp_impl(const char *, const char *) asm(__XNU_SYM_PREFIX "strcasecmp");
++extern int strncasecmp_impl(const char *, const char *, size_t) asm(__XNU_SYM_PREFIX "strncasecmp");
++extern int strlcasecmp_impl(const char *, const char *, size_t) asm(__XNU_SYM_PREFIX "strlcasecmp");
++extern int strbufcasecmp_impl(const char *, size_t, const char *, size_t) asm(__XNU_SYM_PREFIX "strbufcasecmp");
+ 
+-extern char *strchr_impl(const char *, int) asm("_strchr");
+-extern char *strrchr_impl(const char *, int) asm("_strrchr");
+-extern char *strnstr_impl(const char *s, const char *, size_t) asm("_strnstr");
++extern char *strchr_impl(const char *, int) asm(__XNU_SYM_PREFIX "strchr");
++extern char *strrchr_impl(const char *, int) asm(__XNU_SYM_PREFIX "strrchr");
++extern char *strnstr_impl(const char *s, const char *, size_t) asm(__XNU_SYM_PREFIX "strnstr");
+ 
+-extern size_t strlcat_impl(char *, const char *, size_t) asm("_strlcat");
+-extern const char *strbufcat_impl(char *, size_t, const char *, size_t) asm("_strbufcat");
+-extern size_t strlcpy_impl(char *, const char *, size_t) asm("_strlcpy");
+-extern const char *strbufcpy_impl(char *, size_t, const char *, size_t) asm("_strbufcpy");
++extern size_t strlcat_impl(char *, const char *, size_t) asm(__XNU_SYM_PREFIX "strlcat");
++extern const char *strbufcat_impl(char *, size_t, const char *, size_t) asm(__XNU_SYM_PREFIX "strbufcat");
++extern size_t strlcpy_impl(char *, const char *, size_t) asm(__XNU_SYM_PREFIX "strlcpy");
++extern const char *strbufcpy_impl(char *, size_t, const char *, size_t) asm(__XNU_SYM_PREFIX "strbufcpy");
+ 
+ /*
+  * Deprecated functions
+  */
+-extern char *strncpy_impl(char *, const char *, size_t) asm("_strncpy");
+-extern char *strncat_impl(char *, const char *, size_t) asm("_strncat");
++extern char *strncpy_impl(char *, const char *, size_t) asm(__XNU_SYM_PREFIX "strncpy");
++extern char *strncat_impl(char *, const char *, size_t) asm(__XNU_SYM_PREFIX "strncat");
+ 
+ #if CONFIG_VSPRINTF
+-extern char *strcpy_impl(char *, const char *) asm("_strcpy");
+-extern char *strcat_impl(char *, const char *) asm("_strcat");
++extern char *strcpy_impl(char *, const char *) asm(__XNU_SYM_PREFIX "strcpy");
++extern char *strcat_impl(char *, const char *) asm(__XNU_SYM_PREFIX "strcat");
+ #endif
+ 
+ #endif /* _MACHINE_STRING_H_ */
+diff --git a/osfmk/vm/pmap.h b/osfmk/vm/pmap.h
+index 67ebd6a..a6ff33b 100644
+--- a/osfmk/vm/pmap.h
++++ b/osfmk/vm/pmap.h
+@@ -190,7 +190,7 @@ extern void *pmap_steal_zone_memory(vm_size_t size, vm_size_t alignment); /* Ear
+ #endif /* HAS_MTE */
+ 
+ extern uint_t pmap_free_pages(void); /* report remaining unused physical pages */
+-#if defined(__arm__) || defined(__arm64__)
++#if defined(__arm__) || defined(__arm64__) || defined(__wasm__)
+ extern ppnum_t pmap_first_pnum;           /* the first valid physical page on the system == atop(gDramBase) */
+ extern uint_t pmap_free_pages_span(void); /* report phys address range of unused physical pages */
+ #endif /* defined(__arm__) || defined(__arm64__) */
+@@ -826,7 +826,7 @@ extern const pmap_t     kernel_pmap;            /* The kernel's map */
+ 	                                         * be upgraded */
+ #define PMAP_OPTIONS_CLEAR_WRITE 0x2000
+ #define PMAP_OPTIONS_TRANSLATED_ALLOW_EXECUTE 0x4000 /* Honor execute for translated processes */
+-#if defined(__arm__) || defined(__arm64__)
++#if defined(__arm__) || defined(__arm64__) || defined(__wasm__)
+ #define PMAP_OPTIONS_FF_LOCKED  0x8000
+ #define PMAP_OPTIONS_FF_WIRED   0x10000
+ #endif
+diff --git a/osfmk/vm/vm_map.c b/osfmk/vm/vm_map.c
+index fd9e108..15b069b 100644
+--- a/osfmk/vm/vm_map.c
++++ b/osfmk/vm/vm_map.c
+@@ -12722,10 +12722,11 @@ vm_map_fork(
+ 	pmap_is64bit =
+ #if defined(__i386__) || defined(__x86_64__)
+ 	    old_map->pmap->pm_task_map != TASK_MAP_32BIT;
+-#elif defined(__arm64__)
++#elif defined(__arm64__) || defined(__wasm__)
+ 	    old_map->pmap->is_64bit;
+ #else
+ #error Unknown architecture.
++
+ #endif
+ 
+ 	unsigned int pmap_flags = 0;
+diff --git a/osfmk/vm/vm_resident.c b/osfmk/vm/vm_resident.c
+index 8bebebb..8a5f239 100644
+--- a/osfmk/vm/vm_resident.c
++++ b/osfmk/vm/vm_resident.c
+@@ -2593,7 +2593,7 @@ uint64_t secluded_shutoff_headroom = 150 * 1024 * 1024; /* original value from N
+ #endif /* CONFIG_SECLUDED_MEMORY */
+ 
+ 
+-#if defined(__arm64__)
++#if defined(__arm64__) || defined(__wasm__)
+ extern void patch_low_glo_vm_page_info(void *, void *, uint32_t);
+ #endif
+ 
+diff --git a/osfmk/vm/vm_shared_region.c b/osfmk/vm/vm_shared_region.c
+index 0b68829..1df1e8a 100644
+--- a/osfmk/vm/vm_shared_region.c
++++ b/osfmk/vm/vm_shared_region.c
+@@ -3743,7 +3743,7 @@ vm_commpage_enter(
+ 	task_t          task,
+ 	boolean_t       is64bit)
+ {
+-#if   defined(__arm64__)
++#if   defined(__arm64__) || defined(__wasm__)
+ #pragma unused(is64bit)
+ 	(void)task;
+ 	(void)map;
+diff --git a/osfmk/wasm/cpu_capabilities.h b/osfmk/wasm/cpu_capabilities.h
+deleted file mode 100644
+index 46e2b80..0000000
+--- a/osfmk/wasm/cpu_capabilities.h
++++ /dev/null
+@@ -1,409 +0,0 @@
+-/*
+- * Copyright (c) 2007 Apple Inc. All rights reserved.
+- *
+- * @APPLE_OSREFERENCE_LICENSE_HEADER_START@
+- *
+- * This file contains Original Code and/or Modifications of Original Code
+- * as defined in and that are subject to the Apple Public Source License
+- * Version 2.0 (the 'License'). You may not use this file except in
+- * compliance with the License. The rights granted to you under the License
+- * may not be used to create, or enable the creation or redistribution of,
+- * unlawful or unlicensed copies of an Apple operating system, or to
+- * circumvent, violate, or enable the circumvention or violation of, any
+- * terms of an Apple operating system software license agreement.
+- *
+- * Please obtain a copy of the License at
+- * http://www.opensource.apple.com/apsl/ and read it before using this file.
+- *
+- * The Original Code and all software distributed under the License are
+- * distributed on an 'AS IS' basis, WITHOUT WARRANTY OF ANY KIND, EITHER
+- * EXPRESS OR IMPLIED, AND APPLE HEREBY DISCLAIMS ALL SUCH WARRANTIES,
+- * INCLUDING WITHOUT LIMITATION, ANY WARRANTIES OF MERCHANTABILITY,
+- * FITNESS FOR A PARTICULAR PURPOSE, QUIET ENJOYMENT OR NON-INFRINGEMENT.
+- * Please see the License for the specific language governing rights and
+- * limitations under the License.
+- *
+- * @APPLE_OSREFERENCE_LICENSE_HEADER_END@
+- */
+-#ifdef  PRIVATE
+-
+-#ifndef _WASM_CPU_CAPABILITIES_H
+-#define _WASM_CPU_CAPABILITIES_H
+-
+-#if defined (__arm__) || defined (__arm64__)
+-
+-#ifndef __ASSEMBLER__
+-#include <stdint.h>
+-#include <mach/vm_types.h>
+-#endif
+-
+-
+-#define USER_TIMEBASE_NONE   0
+-#define USER_TIMEBASE_SPEC   1
+-#define USER_TIMEBASE_NOSPEC 2
+-#define USER_TIMEBASE_NOSPEC_APPLE 3
+-
+-/*
+- * This is the authoritative way to determine from user mode what
+- * implementation-specific processor features are available.
+- * This API only supported for Apple internal use.
+- *
+- */
+-
+-/*
+- * Bit definitions for _cpu_capabilities:
+- */
+-#define kHasFeatFP16                    0x00000008      // ARM v8.2 NEON FP16 supported
+-#define kCache32                        0x00000010      // cache line size is 32 bytes
+-#define kCache64                        0x00000020      // cache line size is 64 bytes
+-#define kCache128                       0x00000040      // cache line size is 128 bytes
+-#define kFastThreadLocalStorage         0x00000080      // TLS ptr is kept in a user-mode-readable register
+-#define kHasAdvSIMD                     0x00000100      // Advanced SIMD is supported
+-#define kHasAdvSIMD_HPFPCvt             0x00000200      // Advanced SIMD half-precision
+-#define kHasVfp                         0x00000400      // VFP is supported
+-#define kHasUCNormalMemory              0x00000800      // Uncacheable normal memory type supported
+-#define kHasEvent                       0x00001000      // WFE/SVE and period event wakeup
+-#define kHasFMA                         0x00002000      // Fused multiply add is supported
+-#define kHasFeatFHM                     0x00004000      // Optional ARMv8.2 FMLAL/FMLSL instructions (required in ARMv8.4)
+-#define kUP                             0x00008000      // set if (kNumCPUs == 1)
+-#define kNumCPUs                        0x00FF0000      // number of CPUs (see _NumCPUs() below)
+-#define kHasARMv8Crypto                 0x01000000      // Optional ARMv8 Crypto extensions
+-#define kHasFeatLSE                     0x02000000      // ARMv8.1 Atomic instructions supported
+-#define kHasARMv8Crc32                  0x04000000      // Optional ARMv8 crc32 instructions (required in ARMv8.1)
+-#define kHasFeatSHA512                  0x80000000      // Optional ARMv8.2 SHA512 instructions
+-/* Extending into 64-bits from here: */
+-#define kHasFeatSHA3            0x0000000100000000      // Optional ARMv8.2 SHA3 instructions
+-#define kHasFeatFCMA            0x0000000200000000      // ARMv8.3 complex number instructions
+-#define kHasFeatAFP             0x0000000400000000      // ARMv8.7 alternate floating point mode
+-#define kHasFEATFlagM           0x0000010000000000
+-#define kHasFEATFlagM2          0x0000020000000000
+-#define kHasFeatDotProd         0x0000040000000000
+-#define kHasFeatRDM             0x0000080000000000
+-#define kHasFeatSPECRES         0x0000100000000000
+-#define kHasFeatSB              0x0000200000000000
+-#define kHasFeatFRINTTS         0x0000400000000000
+-#define kHasArmv8GPI            0x0000800000000000
+-#define kHasFeatLRCPC           0x0001000000000000
+-#define kHasFeatLRCPC2          0x0002000000000000
+-#define kHasFeatJSCVT           0x0004000000000000
+-#define kHasFeatPAuth           0x0008000000000000
+-#define kHasFeatDPB             0x0010000000000000
+-#define kHasFeatDPB2            0x0020000000000000
+-#define kHasFeatLSE2            0x0040000000000000
+-#define kHasFeatCSV2            0x0080000000000000
+-#define kHasFeatCSV3            0x0100000000000000
+-#define kHasFeatDIT             0x0200000000000000
+-#define kHasFP_SyncExceptions   0x0400000000000000
+-#define kHasFeatSME             0x0800000000000000
+-#define kHasFeatSME2            0x1000000000000000
+-#define kHasFeatSME2p1          0x2000000000000000
+-
+-/* Individual features coalesced to save bits */
+-#define kHasFeatSHA256          kHasARMv8Crypto
+-#define kHasFeatSHA1            kHasARMv8Crypto
+-#define kHasFeatAES             kHasARMv8Crypto
+-#define kHasFeatPMULL           kHasARMv8Crypto
+-
+-/* Deprecated names */
+-#define kHasNeonFP16            kHasFeatFP16
+-#define kHasNeon                kHasAdvSIMD
+-#define kHasNeonHPFP            kHasAdvSIMD_HPFPCvt
+-#define kHasARMv82FHM           kHasFeatFHM
+-#define kHasARMv81Atomics       kHasFeatLSE
+-#define kHasARMv82SHA512        kHasFeatSHA512
+-#define kHasARMv82SHA3          kHasFeatSHA3
+-#define kHasARMv83CompNum       kHasFeatFCMA
+-
+-#define kNumCPUsShift                   16              // see _NumCPUs() below
+-/*
+- * Bit definitions for multiuser_config:
+- */
+-#define kIsMultiUserDevice      0x80000000      // this device is in multiuser mode
+-#define kHasSecondaryUsers      0x40000000      // this device has Secondary Users
+-#define kMultiUserCurrentUserMask       0x3fffffff      // the current user UID of the multiuser device
+-
+-#ifndef __ASSEMBLER__
+-#include <sys/commpage_private.h>
+-
+-__BEGIN_DECLS
+-extern uint64_t _get_cpu_capabilities( void );
+-__END_DECLS
+-
+-__inline static
+-int
+-_NumCPUs( void )
+-{
+-	return (_get_cpu_capabilities() & kNumCPUs) >> kNumCPUsShift;
+-}
+-
+-
+-typedef struct {
+-	volatile uint64_t       TimeBase;
+-	volatile uint32_t       TimeStamp_sec;
+-	volatile uint32_t       TimeStamp_usec;
+-	volatile uint32_t       TimeBaseTicks_per_sec;
+-	volatile uint32_t       TimeBaseTicks_per_usec;
+-	volatile uint64_t       TimeBase_magic;
+-	volatile uint32_t       TimeBase_add;
+-	volatile uint32_t       TimeBase_shift;
+-} commpage_timeofday_data_t;
+-
+-__BEGIN_DECLS
+-extern vm_address_t                             _get_commpage_priv_address(void);
+-extern vm_address_t                             _get_commpage_ro_address(void);
+-extern vm_address_t                             _get_commpage_text_priv_address(void);
+-__END_DECLS
+-
+-#endif /* __ASSEMBLER__ */
+-
+-
+-/*
+- * The shared kernel/user "comm page(s)":
+- */
+-
+-#if defined(__LP64__)
+-
+-#define _COMM_PAGE64_BASE_ADDRESS               (0x0000000FFFFFC000ULL) /* In TTBR0 */
+-#define _COMM_PAGE64_RO_ADDRESS                 (0x0000000FFFFF4000ULL) /* In TTBR0 */
+-#define _COMM_PAGE64_AREA_LENGTH                (_COMM_PAGE32_AREA_LENGTH)
+-#define _COMM_PAGE64_AREA_USED                  (-1)
+-
+-#define _COMM_PAGE_PRIV(_addr_)                 ((_addr_) - (_COMM_PAGE_START_ADDRESS) + _get_commpage_priv_address())
+-
+-#ifdef KERNEL_PRIVATE
+-#define _COMM_PAGE_RW_OFFSET                    (0)
+-#define _COMM_PAGE_RO_OFFSET                    (0)
+-#define _COMM_PAGE_AREA_LENGTH                  (PAGE_SIZE)
+-
+-#define _COMM_PAGE_BASE_ADDRESS                 (_get_commpage_priv_address())
+-#define _COMM_PAGE_START_ADDRESS                (_get_commpage_priv_address())
+-#define _COMM_PAGE_RO_ADDRESS                   (_get_commpage_ro_address())
+-
+-/**
+- * This represents the size of the memory region that the commpage is nested in.
+- * On 4K page systems, this is 1GB, and on 16KB page systems this is technically
+- * only 32MB, but to keep consistency across address spaces we always reserve
+- * 1GB for the commpage on ARM devices.
+- *
+- * The commpage itself only takes up a single page, but its page tables are
+- * being shared across every user process. Entries should not be allowed to
+- * be created in those shared tables, which is why the VM uses these values to
+- * reserve the entire nesting region in every user process address space.
+- *
+- * If the commpage base address changes, these values might also need to be
+- * updated.
+- */
+-#define _COMM_PAGE64_NESTING_START                (0x0000000FC0000000ULL)
+-#define _COMM_PAGE64_NESTING_SIZE                 (0x40000000ULL) /* 1GiB */
+-_Static_assert((_COMM_PAGE64_BASE_ADDRESS >= _COMM_PAGE64_NESTING_START) &&
+-    (_COMM_PAGE64_BASE_ADDRESS < (_COMM_PAGE64_NESTING_START + _COMM_PAGE64_NESTING_SIZE)),
+-    "_COMM_PAGE64_BASE_ADDRESS is not within the nesting region. Commpage nesting "
+-    "region probably needs to be updated.");
+-
+-#else /* KERNEL_PRIVATE */
+-/*
+- * <sys/commpage.h> defines a couple of convenience macros
+- * to help read data from the commpage.
+- */
+-#define _COMM_PAGE_AREA_LENGTH                  (4096)
+-
+-#define _COMM_PAGE_BASE_ADDRESS                 _COMM_PAGE64_BASE_ADDRESS
+-#define _COMM_PAGE_START_ADDRESS                _COMM_PAGE64_BASE_ADDRESS
+-#define _COMM_PAGE_RO_ADDRESS                   _COMM_PAGE64_RO_ADDRESS
+-#endif /* KERNEL_PRIVATE */
+-
+-#else /* __LP64__ */
+-
+-#define _COMM_PAGE64_BASE_ADDRESS               (-1)
+-#define _COMM_PAGE64_AREA_LENGTH                (-1)
+-#define _COMM_PAGE64_AREA_USED                  (-1)
+-
+-// macro to change a user comm page address to one that is accessible from privileged mode
+-// this macro is stubbed as PAN is not available on AARCH32,
+-// but this may still be required for compatibility
+-#define _COMM_PAGE_PRIV(_addr_)                 (_addr_)
+-
+-#ifdef KERNEL_PRIVATE
+-#define _COMM_PAGE_RW_OFFSET                    (_get_commpage_priv_address()-_COMM_PAGE_BASE_ADDRESS)
+-#define _COMM_PAGE_RO_OFFSET                    (_get_commpage_ro_address()-_COMM_PAGE_RO_ADDRESS)
+-#define _COMM_PAGE_AREA_LENGTH                  (PAGE_SIZE)
+-#else /* KERNEL_PRIVATE */
+-#define _COMM_PAGE_AREA_LENGTH                  (4096)
+-#endif /* KERNEL_PRIVATE */
+-
+-#define _COMM_PAGE_BASE_ADDRESS                 _COMM_PAGE32_BASE_ADDRESS
+-#define _COMM_PAGE_START_ADDRESS                _COMM_PAGE32_BASE_ADDRESS
+-#define _COMM_PAGE_RO_ADDRESS                   _COMM_PAGE32_RO_ADDRESS
+-
+-#endif /* __LP64__ */
+-
+-#define _COMM_PAGE32_BASE_ADDRESS               (0xFFFF4000)            /* Must be outside of normal map bounds */
+-#define _COMM_PAGE32_RO_ADDRESS                 (0xFFFFC000)            /* Must be outside of normal map bounds */
+-#define _COMM_PAGE32_AREA_LENGTH                (_COMM_PAGE_AREA_LENGTH)
+-#define _COMM_PAGE32_TEXT_START                 (-1)
+-
+-#define _COMM_PAGE32_OBJC_SIZE                  0ULL
+-#define _COMM_PAGE32_OBJC_BASE                  0ULL
+-#define _COMM_PAGE64_OBJC_SIZE                  0ULL
+-#define _COMM_PAGE64_OBJC_BASE                  0ULL
+-
+-/*
+- * Comm page layout versions
+- *
+- * If you need to create an RO variant of an existing commpage field (see "Comm page data fields"
+- * description below), bump the maximum value of _COMM_PAGE_LAYOUT_VERSION.  The kernel should
+- * always use the latest version.  Individual build targets may default to lower versions as
+- * needed.  For layout versions lower than the version in which an RO variant was added, the
+- * field should be defined to use the "legacy" RW offset.  In general, we expect these comm page
+- * fields to only be used by platform-level binaries, which are typically coupled to the SDK.
+- * A notable exception are simulator targets, which must run the latest platform binaries against
+- * older host kernels.  Individual builds can also override _COMM_PAGE_LAYOUT_VERSION if they
+- * should need to for some reason.
+- * Note that we don't use the _COMM_PAGE_VERSION field to provide conditional runtime access
+- * to these RO fields, as the version resides in the legacy kernel-writable page and could be
+- * spoofed by an attacker.
+- */
+-
+-#ifndef _COMM_PAGE_LAYOUT_VERSION
+-
+-#if KERNEL
+-#define _COMM_PAGE_LAYOUT_VERSION 1
+-#elif TARGET_OS_SIMULATOR
+-// Simulators require running platform libraries built against new SDKs on older hosts
+-#define _COMM_PAGE_LAYOUT_VERSION 0
+-#else
+-#define _COMM_PAGE_LAYOUT_VERSION 1
+-#endif
+-
+-#endif // #ifndef _COMM_PAGE_LAYOUT_VERSION
+-
+-/*
+- * Comm page data fields
+- *
+- * There is always at least one comm page, backed by a physical page with a kernel RW mapping.
+- * Apply the _COMM_PAGE_PRIV macro to use this mapping in kernel mode.
+- * Depending on device configuration, there may be an additional comm page, backed by a physical
+- * page with a kernel RO mapping.  This is an additional security measure for certain high-value
+- * comm page fields which only need to be accessed from the kernel during early boot.
+- * Fields that wish to use this page when available should be defined here as an offset from
+- * _COMM_PAGE_RO_ADDRESS instead of _COMM_PAGE_START_ADDRESS, and should be placed at an offset
+- * that does not overlap with any other RO or RW field.  If an existing field is migrated from
+- * the RW to the RO page, the RW definition should be preserved with a _LEGACY suffix in order
+- * to maintain binary compatibility.
+- */
+-#define _COMM_PAGE_SIGNATURE                    (_COMM_PAGE_START_ADDRESS+0x000)        // first few bytes are a signature
+-#define _COMM_PAGE_SIGNATURELEN                 (0x10)
+-#define _COMM_PAGE_CPU_CAPABILITIES64           (_COMM_PAGE_START_ADDRESS+0x010)        /* uint64_t _cpu_capabilities */
+-#define _COMM_PAGE_UNUSED                       (_COMM_PAGE_START_ADDRESS+0x018)        /* 6 unused bytes */
+-#define _COMM_PAGE_VERSION                      (_COMM_PAGE_START_ADDRESS+0x01E)        // 16-bit version#
+-#define _COMM_PAGE_THIS_VERSION                 3                                       // version of the commarea format
+-
+-#define _COMM_PAGE_CPU_CAPABILITIES             (_COMM_PAGE_START_ADDRESS+0x020)        // uint32_t _cpu_capabilities
+-#define _COMM_PAGE_NCPUS                        (_COMM_PAGE_START_ADDRESS+0x022)        // uint8_t number of configured CPUs
+-
+-#define _COMM_PAGE_USER_PAGE_SHIFT_32_LEGACY    (_COMM_PAGE_START_ADDRESS+0x024)        // VM page shift for 32-bit processes
+-#if _COMM_PAGE_LAYOUT_VERSION >= 1
+-#define _COMM_PAGE_USER_PAGE_SHIFT_32           (_COMM_PAGE_RO_ADDRESS+0x024)           // VM page shift for 32-bit processes
+-#else
+-#define _COMM_PAGE_USER_PAGE_SHIFT_32            _COMM_PAGE_USER_PAGE_SHIFT_32_LEGACY
+-#endif
+-
+-#define _COMM_PAGE_USER_PAGE_SHIFT_64_LEGACY    (_COMM_PAGE_START_ADDRESS+0x025)        // VM page shift for 64-bit processes
+-#if _COMM_PAGE_LAYOUT_VERSION >= 1
+-#define _COMM_PAGE_USER_PAGE_SHIFT_64           (_COMM_PAGE_RO_ADDRESS+0x025)           // VM page shift for 64-bit processes
+-#else
+-#define _COMM_PAGE_USER_PAGE_SHIFT_64            _COMM_PAGE_USER_PAGE_SHIFT_64_LEGACY
+-#endif
+-
+-#define _COMM_PAGE_CACHE_LINESIZE               (_COMM_PAGE_START_ADDRESS+0x026)        // uint16_t cache line size
+-#define _COMM_PAGE_UNUSED4                      (_COMM_PAGE_START_ADDRESS+0x028)        // used to be _COMM_PAGE_SCHED_GEN: uint32_t scheduler generation number (count of pre-emptions)
+-#define _COMM_PAGE_UNUSED3                      (_COMM_PAGE_START_ADDRESS+0x02C)        // used to be _COMM_PAGE_SPIN_COUNT: uint32_t max spin count for mutex's (3 bytes unused)
+-#define _COMM_PAGE_CPU_CLUSTERS                 (_COMM_PAGE_START_ADDRESS+0x02F)        // uint8_t number of CPU clusters
+-#define _COMM_PAGE_MEMORY_PRESSURE              (_COMM_PAGE_START_ADDRESS+0x030)        // uint32_t copy of vm_memory_pressure
+-#define _COMM_PAGE_ACTIVE_CPUS                  (_COMM_PAGE_START_ADDRESS+0x034)        // uint8_t number of active CPUs (hw.activecpu)
+-#define _COMM_PAGE_PHYSICAL_CPUS                (_COMM_PAGE_START_ADDRESS+0x035)        // uint8_t number of physical CPUs (hw.physicalcpu_max)
+-#define _COMM_PAGE_LOGICAL_CPUS                 (_COMM_PAGE_START_ADDRESS+0x036)        // uint8_t number of logical CPUs (hw.logicalcpu_max)
+-
+-#define _COMM_PAGE_KERNEL_PAGE_SHIFT_LEGACY     (_COMM_PAGE_START_ADDRESS+0x037)        // uint8_t kernel vm page shift */
+-#if _COMM_PAGE_LAYOUT_VERSION >= 1
+-#define _COMM_PAGE_KERNEL_PAGE_SHIFT            (_COMM_PAGE_RO_ADDRESS+0x037)           // uint8_t kernel vm page shift */
+-#else
+-#define _COMM_PAGE_KERNEL_PAGE_SHIFT            _COMM_PAGE_KERNEL_PAGE_SHIFT_LEGACY
+-#endif
+-
+-#define _COMM_PAGE_MEMORY_SIZE                  (_COMM_PAGE_START_ADDRESS+0x038)        // uint64_t max memory size */
+-#define _COMM_PAGE_TIMEOFDAY_DATA               (_COMM_PAGE_START_ADDRESS+0x040)        // used by gettimeofday(). Currently, sizeof(commpage_timeofday_data_t) = 40. A new struct is used on gettimeofday but space is reserved on the commpage for compatibility
+-#define _COMM_PAGE_CPUFAMILY                    (_COMM_PAGE_START_ADDRESS+0x080)        // used by memcpy() resolver
+-
+-#define _COMM_PAGE_DEV_FIRM_LEGACY              (_COMM_PAGE_START_ADDRESS+0x084)        // uint32_t handle on PE_i_can_has_debugger
+-#if _COMM_PAGE_LAYOUT_VERSION >= 1
+-#define _COMM_PAGE_DEV_FIRM                     (_COMM_PAGE_RO_ADDRESS+0x084)           // uint32_t handle on PE_i_can_has_debugger
+-#else
+-#define _COMM_PAGE_DEV_FIRM                     _COMM_PAGE_DEV_FIRM_LEGACY
+-#endif
+-
+-#define _COMM_PAGE_TIMEBASE_OFFSET              (_COMM_PAGE_START_ADDRESS+0x088)        // uint64_t timebase offset for constructing mach_absolute_time()
+-#define _COMM_PAGE_USER_TIMEBASE                (_COMM_PAGE_START_ADDRESS+0x090)        // uint8_t is userspace mach_absolute_time supported (can read the timebase)
+-#define _COMM_PAGE_CONT_HWCLOCK                 (_COMM_PAGE_START_ADDRESS+0x091)        // uint8_t is always-on hardware clock present for mach_continuous_time()
+-#define _COMM_PAGE_DTRACE_DOF_ENABLED           (_COMM_PAGE_START_ADDRESS+0x092)        // uint8_t 0 if userspace DOF disable, 1 if enabled
+-#define _COMM_PAGE_UNUSED0                      (_COMM_PAGE_START_ADDRESS+0x093)        // 5 unused bytes
+-#define _COMM_PAGE_CONT_TIMEBASE                (_COMM_PAGE_START_ADDRESS+0x098)        // uint64_t base for mach_continuous_time() relative to mach_absolute_time()
+-#define _COMM_PAGE_BOOTTIME_USEC                (_COMM_PAGE_START_ADDRESS+0x0A0)        // uint64_t boottime in microseconds
+-#define _COMM_PAGE_CONT_HW_TIMEBASE             (_COMM_PAGE_START_ADDRESS+0x0A8)        // uint64_t base for mach_continuous_time() relative to CNT[PV]CT
+-
+-// aligning to 64byte for cacheline size
+-#define _COMM_PAGE_APPROX_TIME                  (_COMM_PAGE_START_ADDRESS+0x0C0)        // uint64_t last known mach_absolute_time()
+-#define _COMM_PAGE_APPROX_TIME_SUPPORTED        (_COMM_PAGE_START_ADDRESS+0x0C8)        // uint8_t is mach_approximate_time supported
+-
+-
+-#define _COMM_PAGE_UNUSED1                      (_COMM_PAGE_START_ADDRESS+0x0D9)        // 39 unused bytes, align next mutable value to a separate cache line
+-
+-#define _COMM_PAGE_KDEBUG_ENABLE                (_COMM_PAGE_START_ADDRESS+0x100)        // uint32_t export kdebug status bits to userspace
+-#define _COMM_PAGE_ATM_DIAGNOSTIC_CONFIG        (_COMM_PAGE_START_ADDRESS+0x104)        // uint32_t export "atm_diagnostic_config" to userspace
+-#define _COMM_PAGE_MULTIUSER_CONFIG             (_COMM_PAGE_START_ADDRESS+0x108)        // uint32_t export "multiuser_config" to userspace
+-
+-
+-#define _COMM_PAGE_NEWTIMEOFDAY_DATA            (_COMM_PAGE_START_ADDRESS+0x120)        // used by gettimeofday(). Currently, sizeof(new_commpage_timeofday_data_t) = 40.
+-#define _COMM_PAGE_REMOTETIME_PARAMS            (_COMM_PAGE_START_ADDRESS+0x148)        // used by mach_bridge_remote_time(). Currently, sizeof(struct bt_params) = 24
+-#define _COMM_PAGE_DYLD_FLAGS                   (_COMM_PAGE_START_ADDRESS+0x160)        // uint64_t export kern.dyld_system_flags to userspace
+-
+-// aligning to 128 bytes for cacheline/fabric size
+-#define _COMM_PAGE_CPU_QUIESCENT_COUNTER        (_COMM_PAGE_START_ADDRESS+0x180)        // uint64_t, but reserve the whole 128 (0x80) bytes
+-
+-#define _COMM_PAGE_CPU_TO_CLUSTER               (_COMM_PAGE_START_ADDRESS+0x200)        // 256 bytes reserved for (logical) CPU_ID -> CLUSTER_ID mappings
+-
+-// Apple Security Bounty random values
+-#define _COMM_PAGE_ASB_TARGET_VALUE             (_COMM_PAGE_START_ADDRESS+0x320)        // uint64_t for random value
+-#define _COMM_PAGE_ASB_TARGET_ADDRESS           (_COMM_PAGE_START_ADDRESS+0x328)        // uint64_t for random target address
+-#define _COMM_PAGE_ASB_TARGET_KERN_VALUE        (_COMM_PAGE_START_ADDRESS+0x330)        // uint64_t for random kernel value
+-#define _COMM_PAGE_ASB_TARGET_KERN_ADDRESS      (_COMM_PAGE_START_ADDRESS+0x338)        // uint64_t for random kernel target address
+-
+-#define _COMM_PAGE_APT_MSG_POLICY               (_COMM_PAGE_START_ADDRESS+0x340)        // uint8_t for APT_MSG policy
+-
+-#define _COMM_PAGE_APT_ACTIVE                   (_COMM_PAGE_START_ADDRESS+0x341)        // uint8_t for APT active status (infrequently mutated)
+-
+-#if defined(PRIVATE)
+-#define _COMM_PAGE_SECURITY_RESEARCH_DEVICE_ERM_ACTIVE (_COMM_PAGE_START_ADDRESS+0x342) // uint8_t for ERM active status (set at boot time)
+-#else
+-#define _COMM_PAGE_RESERVED_0                   (_COMM_PAGE_START_ADDRESS+0x342)
+-#endif
+-
+-#define _COMM_PAGE_END                          (_COMM_PAGE_START_ADDRESS+0xfff)        // end of common page
+-
+-#if defined(__LP64__)
+-#if KERNEL_PRIVATE
+-#define _COMM_PAGE64_TEXT_START_ADDRESS          (_get_commpage_text_priv_address())      // Address through physical aperture
+-#endif
+-/* Offset in bytes from start of text comm page to get to these functions. Start
+- * address to text comm page is from apple array */
+-#define _COMM_PAGE_TEXT_ATOMIC_ENQUEUE                  (0x0)
+-#define _COMM_PAGE_TEXT_ATOMIC_DEQUEUE                  (0x4)
+-#define _COMM_PAGE_TEXT_ATOMIC_TPIDR_EL0                (0x8)
+-
+-#else /* __LP64__ */
+-/* No 32 bit text region */
+-#endif /* __LP64__ */
+-
+-#endif /* defined (__arm__) || defined (__arm64__) */
+-#endif /* _WASM_CPU_CAPABILITIES_H */
+-#endif /* PRIVATE */
+diff --git a/osfmk/wasm/pmap.h b/osfmk/wasm/pmap.h
+index 012c41f..fb5c87c 100644
+--- a/osfmk/wasm/pmap.h
++++ b/osfmk/wasm/pmap.h
+@@ -99,6 +99,19 @@ extern vm_map_address_t pmap_map(vm_map_address_t va, vm_offset_t sa, vm_offset_
+ extern vm_map_address_t pmap_map_bd(vm_map_address_t va, vm_offset_t sa, vm_offset_t ea, vm_prot_t prot);
+ extern pmap_paddr_t pmap_find_pa(pmap_t map, addr64_t va);
+ extern ppnum_t pmap_find_phys(pmap_t map, addr64_t va);
++extern pmap_paddr_t pmap_find_pa_nofault(pmap_t map, addr64_t va);
++extern vm_map_address_t pmap_ptov(pmap_t, ppnum_t);
++extern kern_return_t pmap_map_block(pmap_t pmap, addr64_t va, ppnum_t pa, uint32_t size, vm_prot_t prot, int attr, unsigned int flags);
++extern kern_return_t pmap_map_block_addr(pmap_t pmap, addr64_t va, pmap_paddr_t pa, uint32_t size, vm_prot_t prot, int attr, unsigned int flags);
++extern vm_map_address_t pmap_map_bd_with_options(vm_map_address_t va, vm_offset_t sa, vm_offset_t ea, vm_prot_t prot, int32_t options);
++extern void pmap_pin_kernel_pages(vm_offset_t kva, size_t nbytes);
++extern void pmap_unpin_kernel_pages(vm_offset_t kva, size_t nbytes);
++#define PMAP_MAP_BD_DEVICE                    0x0
++#define PMAP_MAP_BD_WCOMB                     0x1
++#define PMAP_MAP_BD_POSTED                    0x2
++#define PMAP_MAP_BD_POSTED_REORDERED          0x3
++#define PMAP_MAP_BD_POSTED_COMBINED_REORDERED 0x4
++#define PMAP_MAP_BD_MASK                      0x7
+ extern ppnum_t pmap_find_phys_nofault(pmap_t map, addr64_t va);
+ extern boolean_t pmap_valid_address(pmap_paddr_t addr);
+ extern boolean_t pmap_valid_page(ppnum_t pn);
+diff --git a/osfmk/wasm/string.h b/osfmk/wasm/string.h
+new file mode 100644
+index 0000000..82c3cf0
+--- /dev/null
++++ b/osfmk/wasm/string.h
+@@ -0,0 +1,17 @@
++/*
++ * Copyright (c) 2026 xnu-unkernel contributors
++ * SPDX-License-Identifier: APSL-2.0
++ *
++ * String routines wasm/string.c provides (bulk-memory memory.copy and
++ * memory.fill); the rest are subrs.c's portable C versions.
++ */
++#ifndef _WASM_STRING_H_
++#define _WASM_STRING_H_
++
++#define __arch_bcopy                    1
++#define __arch_bzero                    1
++#define __arch_memcpy                   1
++#define __arch_memmove                  1
++#define __arch_memset                   1
++
++#endif /* _WASM_STRING_H_ */
+diff --git a/osfmk/wasm/wasm_platform.h b/osfmk/wasm/wasm_platform.h
+index 8f09a00..df46646 100644
+--- a/osfmk/wasm/wasm_platform.h
++++ b/osfmk/wasm/wasm_platform.h
+@@ -15,6 +15,12 @@
+ 
+ #define CONFIG_THREAD_GROUPS            0
+ 
++/* Apple clang's spellings of the nullability qualifiers. */
++#define __nonnull                       _Nonnull
++#define __nullable                      _Nullable
++#define __null_unspecified              _Null_unspecified
++
++
+ /* No call-frame introspection in wasm: callers are reported as unknown. */
+ #define __builtin_return_address(n)     ((void *)0)
+ 

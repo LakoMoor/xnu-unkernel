@@ -4,7 +4,7 @@
 Everything lands in $KOUT/gen/<component>/..., which kbuild puts on the
 include path ahead of the source tree.
 """
-import os, re, subprocess, shutil, tempfile
+import os, re, subprocess, shutil, sys, tempfile
 
 
 def make_var(makefile, name):
@@ -63,38 +63,42 @@ def gen_mig(src, out, state, clang, migcom, cflags_fn):
                 mig(src, o, defs, cf, clang, migcom, [],
                     ["-novouchers", "-server", NULL, "-user", NULL, "-header", NULL,
                      "-sheader", h])
-    # 2. Kernel stubs the config selected (sources that do not exist).
-    for comp, srcs in state["comps"].items():
-        for s in srcs:
-            if os.path.exists(os.path.join(src, s)) or not s.endswith(".c"):
-                continue
-            d, base = os.path.split(s)
-            o = os.path.join(out, "gen", d)
-            sd = os.path.join(src, d)
-            stem = base[:-2]
-            if stem.endswith("_server"):
-                defs = os.path.join(sd, stem[:-7] + ".defs")
-                args = ["-novouchers", "-mach_msg2", "-user", NULL, "-header", NULL,
-                        "-server", base, "-sheader", stem + ".h"]
-                cpp = KS
-            elif stem.endswith("Server"):
-                defs = os.path.join(sd, stem[:-6] + ".defs")
-                args = ["-novouchers", "-mach_msg2", "-user", NULL, "-header", NULL,
-                        "-server", base, "-sheader", stem + ".h"]
-                cpp = KS
-            elif stem.endswith("_user"):
-                defs = os.path.join(sd, stem[:-5] + ".defs")
-                args = ["-novouchers", "-maxonstack", "1024", "-user", base,
-                        "-header", stem[:-5] + ".h", "-server", NULL, "-sheader", NULL]
-                cpp = KU
-            elif os.path.exists(os.path.join(sd, stem + ".defs")):
-                defs = os.path.join(sd, stem + ".defs")
-                args = ["-novouchers", "-maxonstack", "1024", "-user", base,
-                        "-header", stem + ".h", "-server", NULL, "-sheader", NULL]
-                cpp = KU
-            else:
-                continue
-            mig(src, o, defs, cf, clang, migcom, cpp, args)
+    # 2. Kernel-side stubs and headers each Makefile lists (MIG_KSSRC:
+    #    receive side, MIG_KUSRC: send side), whether or not configured.
+    for comp in ("osfmk",):
+        for sub in sorted(os.listdir(os.path.join(src, comp))):
+            mk = os.path.join(src, comp, sub, "Makefile")
+            sd = os.path.join(src, comp, sub)
+            # kernel-side stubs and headers: seen by this component only
+            o = os.path.join(out, "gen", "kmig", comp, sub)
+            for base in make_var(mk, "MIG_KSSRC") + make_var(mk, "DEVICE_FILES"):
+                if not base.endswith(".c"):
+                    continue
+                stem = base[:-2]
+                for suf in ("_server", "Server"):
+                    if stem.endswith(suf):
+                        defs = os.path.join(sd, stem[:-len(suf)] + ".defs")
+                        break
+                else:
+                    continue
+                if os.path.exists(defs):
+                    mig(src, o, defs, cf, clang, migcom, KS,
+                        ["-novouchers", "-mach_msg2", "-user", NULL, "-header", NULL,
+                         "-server", base, "-sheader", stem + ".h"])
+            for base in make_var(mk, "MIG_KUSRC"):
+                if not base.endswith(".c"):
+                    continue
+                stem = base[:-2]
+                name = stem[:-5] if stem.endswith("_user") else stem
+                defs = os.path.join(sd, name + ".defs")
+                if os.path.exists(defs):
+                    mig(src, o, defs, cf, clang, migcom, KU,
+                        ["-novouchers", "-maxonstack", "1024", "-user", base,
+                         "-header", name + ".h", "-server", NULL, "-sheader", NULL])
+                    # send-side headers are exported to the other components
+                    e = os.path.join(out, "gen", "export", sub)
+                    os.makedirs(e, exist_ok=True)
+                    shutil.copy(os.path.join(o, name + ".h"), os.path.join(e, name + ".h"))
 
 
 def gen_syscalls(src, out):
@@ -177,10 +181,70 @@ def gen_exports(src, out):
                     f.write('#include "%s"\n' % os.path.join(sd, h))
 
 
+def gen_exports_skywalk(src, out):
+    """bsd/skywalk/<sub>/*.h install flat as <skywalk/x.h>."""
+    d = os.path.join(out, "gen", "export", "skywalk")
+    os.makedirs(d, exist_ok=True)
+    sk = os.path.join(src, "bsd", "skywalk")
+    for sub in os.listdir(sk):
+        sd = os.path.join(sk, sub)
+        if not os.path.isdir(sd):
+            continue
+        for h in os.listdir(sd):
+            if h.endswith(".h") and not os.path.exists(os.path.join(sk, h)):
+                with open(os.path.join(d, h), "w") as f:
+                    f.write('#include "%s"\n' % os.path.join(sd, h))
+
+
+def gen_iig(src, out, clang):
+    """DriverKit headers and kernel glue from iokit/DriverKit/*.iig."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    dk = os.path.join(src, "iokit", "DriverKit")
+    inc = os.path.join(out, "gen", "iig-inc")
+    os.makedirs(inc, exist_ok=True)
+    link = os.path.join(inc, "DriverKit")
+    if not os.path.islink(link):
+        os.symlink(dk, link)
+    hdr = os.path.join(out, "gen", "export", "DriverKit")
+    imp = os.path.join(out, "gen", "iokit", "DriverKit")
+    os.makedirs(hdr, exist_ok=True)
+    os.makedirs(imp, exist_ok=True)
+    for h in os.listdir(dk):
+        if h.endswith(".h"):
+            with open(os.path.join(hdr, h), "w") as f:
+                f.write('#include "%s"\n' % os.path.join(dk, h))
+    clangxx = clang + "++" if not clang.endswith("++") else clang
+    jobs = [(os.path.join(dk, d), os.path.join(hdr, d[:-4] + ".h"),
+             os.path.join(imp, d[:-4] + ".iig.cpp"), [])
+            for d in sorted(os.listdir(dk)) if d.endswith(".iig")]
+    # the in-kernel test services have their own .iig
+    ts = os.path.join(src, "iokit", "Tests", "TestServices")
+    tso = os.path.join(out, "gen", "iokit", "Tests", "TestServices")
+    os.makedirs(tso, exist_ok=True)
+    # (their kernel classes exist only in DEVELOPMENT/DEBUG kernels)
+    jobs += [(os.path.join(ts, d), os.path.join(tso, d[:-4] + ".h"),
+              os.path.join(tso, d[:-4] + ".iig.cpp"), ["--impl-guard", "DEVELOPMENT || DEBUG"])
+             for d in sorted(os.listdir(ts)) if d.endswith(".iig")]
+    for defn, header, impl, extra in jobs:
+        subprocess.run([sys.executable, os.path.join(here, "iig.py")] + extra + [
+                        "--def", defn,
+                        "--header", header,
+                        "--impl", impl,
+                        "--clang", clangxx,
+                        "--kernel-src", os.path.join(src, "iokit"),
+                        "--kernel-src", os.path.join(src, "libkern"),
+                        "--", "--target=wasm64-unknown-unknown", "-ffreestanding", "-fblocks", "-DDRIVERKIT_PRIVATE=1", "-DPRIVATE_WIFI_ONLY=1", "-DXNU_PLATFORM_MacOSX",
+                        "-I", inc, "-I", os.path.join(out, "gen", "bsd"), "-I", os.path.join(src, "osfmk"), "-I", os.path.join(src, "bsd"),
+                        "-I", os.path.join(src, "libkern"), "-I", os.path.join(src, "iokit"),
+                        "-I", os.path.join(src, "EXTERNAL_HEADERS")], check=True)
+
+
 def run(src, out, state, clang, migcom, cflags_fn):
     gen_exports(src, out)
+    gen_exports_skywalk(src, out)
     gen_misc(src, out)
     gen_syscalls(src, out)
     gen_ioconf(out, state)
     gen_mig(src, out, state, clang, migcom, cflags_fn)
+    gen_iig(src, out, clang)
     print("gen: done")

@@ -1,0 +1,431 @@
+From 0bf2fde92676e3786f4014e59b0bb76eb9286de2 Mon Sep 17 00:00:00 2001
+From: LakoMoor <lakomoor@gmail.com>
+Date: Wed, 2 Dec 2026 01:03:08 +0300
+Subject: [PATCH 3/6] wasm: osfmk/kern compiles
+
+Zone page packing sets the top bit by hand (kernel addresses are low),
+debug.c follows the x86 panic-buffer path, kernel backtraces of
+interrupted code are unavailable and user ones read kw_regs, and the
+remaining machine headers (commpage, cpu_internal, pmap declarations,
+preemption hooks for locks) are in place.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ bsd/sys/trust_caches.h          |  3 +-
+ osfmk/kern/backtrace.c          | 19 +++++++++++
+ osfmk/kern/debug.h              |  2 +-
+ osfmk/kern/kern_stackshot.c     |  2 ++
+ osfmk/kern/lock_rw_old.c        | 10 +++---
+ osfmk/kern/processor.c          |  3 ++
+ osfmk/kern/zalloc.c             | 16 ++++++++-
+ osfmk/wasm/commpage.h           | 59 +++++++++++++++++++++++++++++++++
+ osfmk/wasm/cpu_internal.h       | 16 +++++++++
+ osfmk/wasm/locks.h              | 14 ++++----
+ osfmk/wasm/machine_routines.h   |  6 ++++
+ osfmk/wasm/pmap.h               |  3 +-
+ osfmk/wasm/sdk/TrustCache/API.h |  1 +
+ osfmk/wasm/thread.h             |  1 -
+ osfmk/wasm/wasm_platform.h      |  4 +++
+ pexpert/pexpert/pexpert.h       |  2 +-
+ 16 files changed, 142 insertions(+), 19 deletions(-)
+ create mode 100644 osfmk/wasm/commpage.h
+ create mode 100644 osfmk/wasm/cpu_internal.h
+
+diff --git a/bsd/sys/trust_caches.h b/bsd/sys/trust_caches.h
+index 12d9de1..921ef88 100644
+--- a/bsd/sys/trust_caches.h
++++ b/bsd/sys/trust_caches.h
+@@ -107,7 +107,8 @@ static_trust_cache_capabilities(
+  */
+ kern_return_t
+ check_trust_cache_runtime_for_uuid(
+-	const uint8_t check_uuid[kUUIDSize]);
++	const uint8_t check_uuid[kUUIDSize
++]);
+ 
+ /**
+  * Unload a trust cache from the system given a UUID. Depending on the implementation, this
+diff --git a/osfmk/kern/backtrace.c b/osfmk/kern/backtrace.c
+index 77044be..c8602ac 100644
+--- a/osfmk/kern/backtrace.c
++++ b/osfmk/kern/backtrace.c
+@@ -247,6 +247,11 @@ interrupted_kernel_pc_fp(uintptr_t *pc, uintptr_t *fp)
+ 	*pc = ml_get_backtrace_pc(state);
+ 	*fp = get_saved_state_fp(state);
+ 
++#elif defined(__wasm__)
++	// Kernel code is wasm: an interrupt never has a kernel PC to report.
++	(void)pc;
++	(void)fp;
++	return KERN_FAILURE;
+ #else // !defined(__arm64__) && !defined(__x86_64__)
+ #error "unsupported architecture"
+ #endif // !defined(__arm64__) && !defined(__x86_64__)
+@@ -493,6 +498,20 @@ backtrace_user(uintptr_t *bt, unsigned int max_frames,
+ 	// ARM expects stack frames to be aligned to 16 bytes.
+ #define INVALID_USER_FP(FP) (((FP) & 0x3UL) != 0UL)
+ 
++#elif defined(__wasm__)
++
++	// User code is AArch64 on kwemu: the registers are a kw_regs.
++	struct kw_regs *state = get_user_regs(thread);
++	if (!state) {
++		error = EINVAL;
++		goto out;
++	}
++
++	user_64 = true;
++	pc = state->pc;
++	fp = fp != 0 ? fp : state->x[29];
++#define INVALID_USER_FP(FP) (((FP) & 0x3UL) != 0UL)
++
+ #else // defined(__arm64__) || defined(__x86_64__)
+ #error "unsupported architecture"
+ #endif // !defined(__arm64__) && !defined(__x86_64__)
+diff --git a/osfmk/kern/debug.h b/osfmk/kern/debug.h
+index c739f4e..fe4ba70 100644
+--- a/osfmk/kern/debug.h
++++ b/osfmk/kern/debug.h
+@@ -791,7 +791,7 @@ extern size_t phys_carveout_size;
+ 
+ extern boolean_t kernel_debugging_restricted(void);
+ 
+-#if defined (__x86_64__)
++#if defined (__x86_64__) || defined(__wasm__)
+ extern void extended_debug_log_init(void);
+ 
+ int     packA(char *inbuf, uint32_t length, uint32_t buflen);
+diff --git a/osfmk/kern/kern_stackshot.c b/osfmk/kern/kern_stackshot.c
+index 970a39a..57d7fde 100644
+--- a/osfmk/kern/kern_stackshot.c
++++ b/osfmk/kern/kern_stackshot.c
+@@ -36,6 +36,8 @@
+ #include <sys/stackshot.h>
+ #if defined(__arm64__)
+ #include <arm/cpu_internal.h>
++#elif defined(__wasm__)
++#include <wasm/cpu_internal.h>
+ #endif /* __arm64__ */
+ #ifdef IMPORTANCE_INHERITANCE
+ #include <ipc/ipc_importance.h>
+diff --git a/osfmk/kern/lock_rw_old.c b/osfmk/kern/lock_rw_old.c
+index 81e32ec..73561a0 100644
+--- a/osfmk/kern/lock_rw_old.c
++++ b/osfmk/kern/lock_rw_old.c
+@@ -106,7 +106,7 @@ KALLOC_TYPE_DEFINE(KT_LCK_RW, lck_rw_t, KT_PRIV_ACCT);
+ #define LCK_RW_LCK_SH_TO_EX1_CODE       0x104
+ #define LCK_RW_LCK_EX_TO_SH_CODE        0x105
+ 
+-#if __x86_64__
++#if __x86_64__ || __wasm__
+ #define LCK_RW_LCK_EX_WRITER_SPIN_CODE  0x106
+ #define LCK_RW_LCK_EX_WRITER_WAIT_CODE  0x107
+ #define LCK_RW_LCK_EX_READER_SPIN_CODE  0x108
+@@ -350,13 +350,13 @@ lck_rw_drain_status(
+ 
+ 	if (wait) {
+ 		deadline = lck_rw_deadline_for_spin(lock);
+-#if __x86_64__
++#if __x86_64__ || __wasm__
+ 		istate = ml_get_interrupts_enabled();
+ #endif
+ 	}
+ 
+ 	for (;;) {
+-#if __x86_64__
++#if __x86_64__ || __wasm__
+ 		data = os_atomic_load(&lock->lck_rw_data, relaxed);
+ #else
+ 		data = load_exclusive32(&lock->lck_rw_data, memory_order_acquire_smp);
+@@ -395,7 +395,7 @@ lck_rw_interlock_spin(
+ 	for (;;) {
+ 		data = atomic_exchange_begin32(&lock->lck_rw_data, &prev, memory_order_relaxed);
+ 		if (data & LCK_RW_INTERLOCK) {
+-#if __x86_64__
++#if __x86_64__ || __wasm__
+ 			cpu_pause();
+ #else
+ 			wait_for_event();
+@@ -437,7 +437,7 @@ lck_rw_grab(
+ 
+ 	if ((flags & LCK_RW_GRAB_F_WAIT) != 0) {
+ 		deadline = lck_rw_deadline_for_spin(lock);
+-#if __x86_64__
++#if __x86_64__ || __wasm__
+ 		istate = ml_get_interrupts_enabled();
+ #endif
+ 	}
+diff --git a/osfmk/kern/processor.c b/osfmk/kern/processor.c
+index 3e35085..17e42c5 100644
+--- a/osfmk/kern/processor.c
++++ b/osfmk/kern/processor.c
+@@ -217,7 +217,10 @@ struct processor        PERCPU_DATA(processor);
+ static timer_call_func_t running_timer_funcs[] = {
+ 	[RUNNING_TIMER_QUANTUM] = thread_quantum_expire,
+ 	[RUNNING_TIMER_PREEMPT] = thread_preempt_expire,
++#if KPERF
+ 	[RUNNING_TIMER_KPERF] = kperf_timer_expire,
++#endif
++
+ 	[RUNNING_TIMER_PERFCONTROL] = perfcontrol_timer_expire,
+ };
+ static_assert(sizeof(running_timer_funcs) / sizeof(running_timer_funcs[0])
+diff --git a/osfmk/kern/zalloc.c b/osfmk/kern/zalloc.c
+index 9edf8c5..6ff9c39 100644
+--- a/osfmk/kern/zalloc.c
++++ b/osfmk/kern/zalloc.c
+@@ -903,15 +903,24 @@ zone_queue_encode(zone_pva_t *headp)
+ __header_always_inline zone_pva_t
+ zone_pva_from_addr(vm_address_t addr)
+ {
++#if __wasm__
++	// kernel addresses are low (linear memory): set the top bit by hand
++	return (zone_pva_t){ (uint32_t)(addr >> PAGE_SHIFT) | 0x80000000u };
++#else
+ 	// cannot use atop() because we want to maintain the sign bit
+ 	return (zone_pva_t){ (uint32_t)((intptr_t)addr >> PAGE_SHIFT) };
++#endif
+ }
+ 
+ __header_always_inline vm_address_t
+ zone_pva_to_addr(zone_pva_t page)
+ {
++#if __wasm__
++	return (vm_offset_t)(page.packed_address & 0x7fffffffu) << PAGE_SHIFT;
++#else
+ 	// cause sign extension so that we end up with the right address
+ 	return (vm_offset_t)(int32_t)page.packed_address << PAGE_SHIFT;
++#endif
+ }
+ 
+ __header_always_inline struct zone_page_metadata *
+@@ -942,7 +951,11 @@ zone_index_from_ptr(const void *ptr)
+ __header_always_inline vm_offset_t
+ zone_meta_to_addr(struct zone_page_metadata *meta)
+ {
++#if __wasm__
++	return ptoa((uint32_t)(meta - zone_info.zi_meta_base) & 0x7fffffffu);
++#else
+ 	return ptoa((int32_t)(meta - zone_info.zi_meta_base));
++#endif
+ }
+ 
+ __attribute__((overloadable))
+@@ -9550,8 +9563,9 @@ zone_bootstrap(void)
+ #endif /* DEBUG || DEVELOPMENT */
+ 
+ 	/* Validate struct zone_packed_virtual_address expectations */
+-#ifndef __BUILDING_XNU_LIBRARY__ /* user-mode addresses are low*/
++#if !defined(__BUILDING_XNU_LIBRARY__) && !defined(__wasm__) /* user-mode addresses are low*/
+ 	static_assert((intptr_t)VM_MIN_KERNEL_ADDRESS < 0, "the top bit must be 1");
++
+ #endif /* __BUILDING_XNU_LIBRARY__ */
+ 	if (VM_KERNEL_POINTER_SIGNIFICANT_BITS - PAGE_SHIFT > 31) {
+ 		panic("zone_pva_t can't pack a kernel page address in 31 bits");
+diff --git a/osfmk/wasm/commpage.h b/osfmk/wasm/commpage.h
+new file mode 100644
+index 0000000..ad56f50
+--- /dev/null
++++ b/osfmk/wasm/commpage.h
+@@ -0,0 +1,59 @@
++/*
++ * Copyright (c) 2003-2008 Apple Computer, Inc. All rights reserved.
++ *
++ * @APPLE_OSREFERENCE_LICENSE_HEADER_START@
++ *
++ * This file contains Original Code and/or Modifications of Original Code
++ * as defined in and that are subject to the Apple Public Source License
++ * Version 2.0 (the 'License'). You may not use this file except in
++ * compliance with the License. The rights granted to you under the License
++ * may not be used to create, or enable the creation or redistribution of,
++ * unlawful or unlicensed copies of an Apple operating system, or to
++ * circumvent, violate, or enable the circumvention or violation of, any
++ * terms of an Apple operating system software license agreement.
++ *
++ * Please obtain a copy of the License at
++ * http://www.opensource.apple.com/apsl/ and read it before using this file.
++ *
++ * The Original Code and all software distributed under the License are
++ * distributed on an 'AS IS' basis, WITHOUT WARRANTY OF ANY KIND, EITHER
++ * EXPRESS OR IMPLIED, AND APPLE HEREBY DISCLAIMS ALL SUCH WARRANTIES,
++ * INCLUDING WITHOUT LIMITATION, ANY WARRANTIES OF MERCHANTABILITY,
++ * FITNESS FOR A PARTICULAR PURPOSE, QUIET ENJOYMENT OR NON-INFRINGEMENT.
++ * Please see the License for the specific language governing rights and
++ * limitations under the License.
++ *
++ * @APPLE_OSREFERENCE_LICENSE_HEADER_END@
++ */
++
++#ifndef _WASM_COMMPAGE_H
++#define _WASM_COMMPAGE_H
++
++#ifndef __ASSEMBLER__
++#include <stdint.h>
++#include <mach/vm_types.h>
++#endif /* __ASSEMBLER__ */
++
++extern void     commpage_set_timestamp(uint64_t tbr, uint64_t secs, uint64_t frac, uint64_t scale, uint64_t tick_per_sec);
++#define commpage_disable_timestamp() commpage_set_timestamp( 0, 0, 0, 0, 0 );
++extern  void    commpage_set_memory_pressure( unsigned int pressure );
++extern  void    commpage_update_active_cpus(void);
++extern  void    commpage_set_spin_count(unsigned int  count);
++extern  void    commpage_update_timebase(void);
++extern  void    commpage_update_mach_approximate_time(uint64_t);
++extern  void    commpage_update_kdebug_state(void);
++extern  void    commpage_update_atm_diagnostic_config(uint32_t);
++extern  void    commpage_update_mach_continuous_time(uint64_t sleeptime);
++extern  void    commpage_update_mach_continuous_time_hw_offset(uint64_t offset);
++extern  void    commpage_update_multiuser_config(uint32_t);
++extern  void    commpage_update_boottime(uint64_t boottime_usec);
++extern  void    commpage_set_remotetime_params(double rate, uint64_t base_local_ts, uint64_t base_remote_ts);
++extern  void    commpage_update_dof(boolean_t enabled);
++extern  void    commpage_update_dyld_flags(uint64_t value);
++extern uint32_t commpage_is_in_pfz64(addr64_t addr);
++extern  void    commpage_update_apt_active(bool active);
++#if defined(PRIVATE)
++extern  void    commpage_set_erm_active(bool active);
++#endif
++
++#endif /* _WASM_COMMPAGE_H */
+diff --git a/osfmk/wasm/cpu_internal.h b/osfmk/wasm/cpu_internal.h
+new file mode 100644
+index 0000000..1a5de9c
+--- /dev/null
++++ b/osfmk/wasm/cpu_internal.h
+@@ -0,0 +1,16 @@
++/*
++ * Copyright (c) 2026 xnu-unkernel contributors
++ * SPDX-License-Identifier: APSL-2.0
++ */
++#ifndef _WASM_CPU_INTERNAL_H_
++#define _WASM_CPU_INTERNAL_H_
++
++#include <mach/kern_return.h>
++#include <wasm/cpu_data_internal.h>
++
++extern void cpu_bootstrap(void);
++extern void cpu_init(void);
++extern void cpu_timebase_init(boolean_t from_boot);
++extern unsigned int real_ncpus;
++
++#endif /* _WASM_CPU_INTERNAL_H_ */
+diff --git a/osfmk/wasm/locks.h b/osfmk/wasm/locks.h
+index 2bc4c3d..3f53030 100644
+--- a/osfmk/wasm/locks.h
++++ b/osfmk/wasm/locks.h
+@@ -112,12 +112,11 @@ extern bool                has_lock_pv;
+ #define LOCK_SNOOP_SPINS_MCS    10
+ #define LOCK_PRETEST            1
+ 
+-/* One CPU, no preemption inside the kernel: spinning only on another wasm stack's lock is a bug. */
+-#define lock_disable_preemption_for_thread(t) ({                                \
+-	uint32_t *__dpft_countp = &(t)->machine.preemption_count;               \
+-	os_atomic_store(__dpft_countp, *__dpft_countp + 1, compiler_acq_rel);   \
+-})
+-#define lock_enable_preemption()                enable_preemption()
++/* One CPU: the thread is always the current one. */
++extern void _disable_preemption(void);
++extern void _enable_preemption(void);
++#define lock_disable_preemption_for_thread(t)   ((void)(t), _disable_preemption())
++#define lock_enable_preemption()                _enable_preemption()
+ #define lock_preemption_level_for_thread(t)     get_preemption_level_for_thread(t)
+ #define lock_preemption_disabled_for_thread(t)  (get_preemption_level_for_thread(t) != 0)
+ #define current_thread()                        current_thread_fast()
+@@ -125,8 +124,7 @@ extern bool                has_lock_pv;
+ 
+ #define wait_for_event()        do { } while (0)
+ 
+-#define __hw_spin_wait_load(
+-ptr, load_var, cond_result, cond_expr) ({ \
++#define __hw_spin_wait_load(ptr, load_var, cond_result, cond_expr) ({ \
+ 	load_var = os_atomic_load(ptr, relaxed);                                \
+ 	cond_result = (cond_expr);                                              \
+ })
+diff --git a/osfmk/wasm/machine_routines.h b/osfmk/wasm/machine_routines.h
+index 8db065c..c05f169 100644
+--- a/osfmk/wasm/machine_routines.h
++++ b/osfmk/wasm/machine_routines.h
+@@ -1506,4 +1506,10 @@ void ml_mte_irg_reseed(void);
+ 
+ __END_DECLS
+ 
++#ifdef XNU_KERNEL_PRIVATE
++/* One CPU: there are no other cores to stop for the debugger. */
++static inline void mp_kdp_enter(boolean_t proceed_on_failure __unused, bool is_stackshot __unused) {}
++static inline void mp_kdp_exit(void) {}
++#endif
++
+ #endif /* _WASM_MACHINE_ROUTINES_H_ */
+diff --git a/osfmk/wasm/pmap.h b/osfmk/wasm/pmap.h
+index e0aebf0..012c41f 100644
+--- a/osfmk/wasm/pmap.h
++++ b/osfmk/wasm/pmap.h
+@@ -53,7 +53,7 @@ typedef uint64_t pmap_paddr_t;
+ struct pmap {
+ 	pmap_paddr_t            root;           /* Sv48 root table (0: kernel) */
+ 	os_ref_atomic_t         ref_count;
+-	decl_simple_lock_data(, lock);
++	lck_ticket_t            lock;
+ 	ledger_t                ledger;
+ 	vm_map_address_t        min, max;
+ 	unsigned int            type;
+@@ -98,6 +98,7 @@ extern vm_map_address_t phystokv_range(pmap_paddr_t pa, vm_size_t *max_len);
+ extern vm_map_address_t pmap_map(vm_map_address_t va, vm_offset_t sa, vm_offset_t ea, vm_prot_t prot, unsigned int flags);
+ extern vm_map_address_t pmap_map_bd(vm_map_address_t va, vm_offset_t sa, vm_offset_t ea, vm_prot_t prot);
+ extern pmap_paddr_t pmap_find_pa(pmap_t map, addr64_t va);
++extern ppnum_t pmap_find_phys(pmap_t map, addr64_t va);
+ extern ppnum_t pmap_find_phys_nofault(pmap_t map, addr64_t va);
+ extern boolean_t pmap_valid_address(pmap_paddr_t addr);
+ extern boolean_t pmap_valid_page(ppnum_t pn);
+diff --git a/osfmk/wasm/sdk/TrustCache/API.h b/osfmk/wasm/sdk/TrustCache/API.h
+index a2dc184..291a8f1 100644
+--- a/osfmk/wasm/sdk/TrustCache/API.h
++++ b/osfmk/wasm/sdk/TrustCache/API.h
+@@ -14,6 +14,7 @@
+ #include <stdbool.h>
+ 
+ #define kTCEntryHashSize 20
++#define kUUIDSize 16
+ 
+ typedef uint32_t TCType_t;
+ typedef uint32_t TCQueryType_t;
+diff --git a/osfmk/wasm/thread.h b/osfmk/wasm/thread.h
+index 3d17989..c7e2166 100644
+--- a/osfmk/wasm/thread.h
++++ b/osfmk/wasm/thread.h
+@@ -18,7 +18,6 @@
+ #include <mach/thread_status.h>
+ 
+ #ifdef MACH_KERNEL_PRIVATE
+-#include <wasm/cpu_data.h>
+ #include <wasm/kw_emu.h>
+ #include <os/base.h>
+ #endif
+diff --git a/osfmk/wasm/wasm_platform.h b/osfmk/wasm/wasm_platform.h
+index ff9ddca..8f09a00 100644
+--- a/osfmk/wasm/wasm_platform.h
++++ b/osfmk/wasm/wasm_platform.h
+@@ -14,6 +14,10 @@
+ #endif
+ 
+ #define CONFIG_THREAD_GROUPS            0
++
++/* No call-frame introspection in wasm: callers are reported as unknown. */
++#define __builtin_return_address(n)     ((void *)0)
++
+ #define MAX_CPUS                        1
+ #define MAX_CPU_CLUSTERS                1
+ #define MAX_CPU_CLUSTER_PHY_ID          0
+diff --git a/pexpert/pexpert/pexpert.h b/pexpert/pexpert/pexpert.h
+index 1e3c2c3..12202e9 100644
+--- a/pexpert/pexpert/pexpert.h
++++ b/pexpert/pexpert/pexpert.h
+@@ -56,7 +56,7 @@ typedef void *cpu_id_t;
+ #endif
+ 
+ #if XNU_KERNEL_PRIVATE
+-#if defined(__arm__) || defined(__arm64__) || defined(__wasm__)
++#if defined(__arm__) || defined(__arm64__)
+ extern struct embedded_panic_header *panic_info;
+ extern vm_offset_t gPanicBase;
+ extern unsigned int gPanicSize;

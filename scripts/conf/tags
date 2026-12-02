@@ -1,12 +1,17 @@
 # Config tags for the wasm kernel (see config/MASTER for their meaning).
-wasm small release
-mach mach_bsd psynch sysv_sem sysv_msg sysv_shm config_coredump
-devfs fdesc fifo nullfs config_mnt_suid
-config_sched_timeshare_core config_sched_deferred_ast config_clutch
-iokit iokitcpp no_kernel_hid
-libkerncpp zlib crypto_sha2
-importance_inheritance config_coalitions config_user_notification
-vm_pressure_events memorystatus
-config_setuid
-msgb_small
-config_macf config_audit
+# This follows MASTER.arm64.MacOSX RELEASE, the combination Apple builds,
+# minus what needs hardware or a debugger: PPL/SPTM/exclaves, dtrace,
+# kperf and CPU counters, KDP, hibernation, the PAC/MTE and PFZ features.
+wasm medium release msgb_large config_requires_u32_munging config_proc_udata_storage
+mach_bsd sysv_sem sysv_msg sysv_shm psynch config_proc_uuid_policy config_coredump config_personas
+devfs fdesc fifo fs_compression config_protect config_mnt_rootsnap config_rosv_startup config_mount_vm config_mount_prebootrecovery config_fse quota namedstreams config_imgsrc_access config_triggers config_ext_resolver config_searchfs config_volfs config_appledouble nullfs config_mnt_suid config_firmlinks config_dataless_files config_union_mounts config_file_leases
+skywalk config_nexus_user_pipe config_nexus_kernel_pipe config_nexus_flowswitch config_nexus_netif
+inet bpfilter dummynet traffic_mgt sendfile ah_all_crypto bond vlan gif stf ifnet_input_chk if_bridge multipath mptcp if_fake if_redirect remote_vif
+ipsec flow_divert necp content_filter
+pf pflog
+iokit iokitcpp no_kernel_hid config_sleep iokitstats
+libkerncpp config_blocks config_kec_fips crypto_sha2 zlib
+mach vc_progress_white importance_inheritance config_atm config_coalitions config_iosched config_sysdiagnose config_telemetry config_quiesce_counter config_user_notification phys_write_acct config_service_port_info config_voucher_deprecated
+config_sched_timeshare_core config_sched_deferred_ast config_clutch config_sched_sfi
+vm_pressure_events memorystatus config_code_decryption encrypted_swap config_deferred_reclaim
+config_macf config_audit config_setuid config_kas_info config_secure_bsd_root config_arcade config_supplemental_signatures
