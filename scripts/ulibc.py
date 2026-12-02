@@ -178,9 +178,8 @@ def newest_header():
 
 def install_headers():
     inc = os.path.join(SYSROOT, "include")
-    if os.path.isdir(inc):
-        shutil.rmtree(inc)
-    shutil.copytree(os.path.join(MUSL, "include"), inc,
+    # copied over what is there: ports (ncurses...) install headers here too
+    shutil.copytree(os.path.join(MUSL, "include"), inc, dirs_exist_ok=True,
                     ignore=shutil.ignore_patterns("*.in"))
     bits = os.path.join(inc, "bits")
     os.makedirs(bits, exist_ok=True)
